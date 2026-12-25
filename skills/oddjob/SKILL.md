@@ -17,7 +17,7 @@ command -v oddjob || test -x "$HOME/.local/bin/oddjob"
 
 If missing, ask the user before installing, then install either from the latest GitHub Release or from source:
 
-- **Prebuilt app (recommended)**: download `Oddjob-v0.7.0-macos-arm64.zip` from `https://github.com/tetracoralla/oddjob/releases/latest`, unzip `Oddjob.app` into `~/Applications/Oddjob.app`, and symlink:
+- **Prebuilt app (recommended)**: download `Oddjob-v0.7.1-macos-arm64.zip` from `https://github.com/tetracoralla/oddjob/releases/latest`, unzip `Oddjob.app` into `~/Applications/Oddjob.app`, and symlink:
   ```sh
   mkdir -p ~/.local/bin
   ln -sfn "$HOME/Applications/Oddjob.app/Contents/Helpers/oddjob" "$HOME/.local/bin/oddjob"

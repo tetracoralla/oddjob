@@ -1,6 +1,6 @@
 {
   "name": "oddjob",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Dispatch and supervise headless coding agent CLIs in isolated Git worktrees on macOS with zero-polling flock barriers and 0-token verification repair.",
   "author": {
     "name": "OpenAdam",

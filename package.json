@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-oddjob",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Oddjob cross-shell macOS coding agent CLI supervisor skill bundle for DeepSeek Harness (dsh)",
   "type": "module",
   "main": "lib/dsh-plugin.mjs",

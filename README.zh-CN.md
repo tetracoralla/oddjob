@@ -42,7 +42,7 @@
 
 ### 方式一：直接下载预编译 Release（无需 Xcode / Swift 环境）
 
-前往 [GitHub Releases](https://github.com/tetracoralla/oddjob/releases/latest) 下载 `Oddjob-v0.7.0-macos-arm64.zip`，解压 `Oddjob.app` 放入 `~/Applications/Oddjob.app` 并建立命令行软链：
+前往 [GitHub Releases](https://github.com/tetracoralla/oddjob/releases/latest) 下载 `Oddjob-v0.7.1-macos-arm64.zip`，解压 `Oddjob.app` 放入 `~/Applications/Oddjob.app` 并建立命令行软链：
 
 ```sh
 mkdir -p ~/.local/bin

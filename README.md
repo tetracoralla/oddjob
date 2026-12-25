@@ -42,7 +42,7 @@ Requires **macOS 14+ (Apple Silicon)**.
 
 ### Option 1: Prebuilt Release (No Xcode Needed)
 
-Download `Oddjob-v0.7.0-macos-arm64.zip` from [GitHub Releases](https://github.com/tetracoralla/oddjob/releases/latest), unzip `Oddjob.app` into `~/Applications/Oddjob.app`, and link the CLI:
+Download `Oddjob-v0.7.1-macos-arm64.zip` from [GitHub Releases](https://github.com/tetracoralla/oddjob/releases/latest), unzip `Oddjob.app` into `~/Applications/Oddjob.app`, and link the CLI:
 
 ```sh
 mkdir -p ~/.local/bin

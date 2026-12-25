@@ -1,7 +1,7 @@
 {
   "name": "oddjob",
   "displayName": "Oddjob",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Native macOS cross-shell coding agent CLI supervisor: dispatch heavy tasks to isolated Git worktrees across Codex, Claude Code, DeepSeek Harness, Antigravity, OpenCode, Kimi, MiniMax, and ZCode with zero-polling flock barriers and 0-token verification repair.",
   "logo": "Resources/AppIcon.svg",
   "author": "OpenAdam",

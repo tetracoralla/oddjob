@@ -11,7 +11,7 @@
       "name": "oddjob",
       "source": "./",
       "description": "Cross-shell macOS coding agent CLI supervisor with zero-polling flock barriers, 0-token verification auto-repair, and read-only menu-bar radar.",
-      "version": "0.7.0",
+      "version": "0.7.1",
       "author": {
         "name": "OpenAdam",
         "email": "oldcloudwong@gmail.com"
