@@ -1,0 +1,23 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "oddjob",
+  "description": "Official Claude Code plugin marketplace for Oddjob — native macOS cross-shell coding agent CLI supervisor",
+  "owner": {
+    "name": "OpenAdam",
+    "email": "oldcloudwong@gmail.com"
+  },
+  "plugins": [
+    {
+      "name": "oddjob",
+      "source": "./",
+      "description": "Cross-shell macOS coding agent CLI supervisor with zero-polling flock barriers, 0-token verification auto-repair, and read-only menu-bar radar.",
+      "version": "0.7.0",
+      "author": {
+        "name": "OpenAdam",
+        "email": "oldcloudwong@gmail.com"
+      },
+      "category": "development",
+      "homepage": "https://github.com/tetracoralla/oddjob"
+    }
+  ]
+}

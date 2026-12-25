@@ -31,8 +31,14 @@ check(codexMatch?.runner == "codex" && codexMatch?.model == "gpt-5.4" && codexMa
 let agyMatch = OddjobCollector.classifyRawAgentCommand("/Applications/Gemini.app/Contents/Helpers/agy --model gemini-2.5-pro --dangerously-skip-permissions -p 'Cut bytes'")
 check(agyMatch?.runner == "agy" && agyMatch?.model == "gemini-2.5-pro", "agy -p parse")
 
-let claudeMatch = OddjobCollector.classifyRawAgentCommand("/Users/user/.local/bin/claude -p 'Fix bug' --model claude-sonnet-4")
-check(claudeMatch?.runner == "claude" && claudeMatch?.model == "claude-sonnet-4", "claude -p parse")
+let claudeMatch = OddjobCollector.classifyRawAgentCommand("/Users/user/.local/bin/claude -p 'Fix bug' --model claude-sonnet-4 --effort high")
+check(claudeMatch?.runner == "claude" && claudeMatch?.model == "claude-sonnet-4" && claudeMatch?.effort == "high", "claude -p parse")
+
+let dshMatch1 = OddjobCollector.classifyRawAgentCommand("/usr/local/bin/dsh --profile headless --approval-policy never -")
+let dshMatch2 = OddjobCollector.classifyRawAgentCommand("dsh headless 'run tests'")
+check(dshMatch1?.runner == "dsh" && dshMatch2?.runner == "dsh", "dsh headless parse")
+check(OddjobCollector.classifyRawAgentCommand("dsh web") == nil &&
+      OddjobCollector.classifyRawAgentCommand("dsh --profile acp") == nil, "dsh non-headless profiles must be ignored")
 
 for (command, runner) in [
     ("node /Applications/ZCode.app/Contents/Resources/glm/zcode.cjs --cwd /tmp --prompt task", "zcode"),
@@ -451,6 +457,7 @@ check(secondPruneCount == 1 && !fm.fileExists(atPath: liveWtJob.path) &&
 // 7. Read-only default model resolution (root TOML vs section tables, raw ps fallback)
 let fakeHome = tmpRoot.appendingPathComponent("fake-home", isDirectory: true)
 try fm.createDirectory(at: fakeHome.appendingPathComponent(".codex"), withIntermediateDirectories: true)
+try fm.createDirectory(at: fakeHome.appendingPathComponent(".claude"), withIntermediateDirectories: true)
 try fm.createDirectory(at: fakeHome.appendingPathComponent(".kimi-code"), withIntermediateDirectories: true)
 
 try """
@@ -462,6 +469,11 @@ model_reasoning_effort = 'high'
 model = "codex-section-trap"
 model_reasoning_effort = "low"
 """.write(to: fakeHome.appendingPathComponent(".codex/config.toml"), atomically: true, encoding: .utf8)
+
+try JSONSerialization.data(withJSONObject: [
+    "model": "claude-opus-4-7",
+    "effortLevel": "high",
+]).write(to: fakeHome.appendingPathComponent(".claude/settings.json"))
 
 try """
 default_model = "kimi-code/k-root"
@@ -476,6 +488,9 @@ default_model = "kimi-code/k-trap"
 let codexDef = OddjobCollector.resolveClientDefaults(runner: "codex", home: fakeHome, environment: [:])
 check(codexDef.model == "codex-root-model" && codexDef.effort == "high",
       "Codex root TOML defaults mismatch: \(codexDef)")
+let claudeDef = OddjobCollector.resolveClientDefaults(runner: "claude", home: fakeHome, environment: [:])
+check(claudeDef.model == "claude-opus-4-7" && claudeDef.effort == "high",
+      "Claude settings.json defaults mismatch: \(claudeDef)")
 let kimiDef = OddjobCollector.resolveClientDefaults(runner: "kimi", home: fakeHome, environment: [:])
 check(kimiDef.model == "kimi-code/k-root" && kimiDef.effort == nil,
       "Kimi root TOML defaults must ignore [secondary_model]: \(kimiDef)")
@@ -495,6 +510,8 @@ let defProcs: [OSProcessEntry] = [
                    command: "/opt/homebrew/bin/codex exec -C \(repoDir.path) -"),
     OSProcessEntry(pid: 9902, ppid: 1, cpuPercent: 1.0, rssKB: 64_000, elapsedSeconds: 30, elapsedRaw: "00:30",
                    command: "/Users/user/.kimi-code/bin/kimi -p 'audit'"),
+    OSProcessEntry(pid: 9903, ppid: 1, cpuPercent: 1.0, rssKB: 64_000, elapsedSeconds: 30, elapsedRaw: "00:30",
+                   command: "/Users/user/.local/bin/claude -p 'audit'"),
     OSProcessEntry(pid: 9904, ppid: 1, cpuPercent: 1.0, rssKB: 64_000, elapsedSeconds: 30, elapsedRaw: "00:30",
                    command: "/opt/homebrew/bin/codex exec -C \(repoDir.path) -m explicit-override -"),
 ]
@@ -509,6 +526,9 @@ check(defItems.first { $0.id == "proc-9901" }?.model == "codex-root-model" &&
 check(defItems.first { $0.id == "proc-9902" }?.model == "kimi-code/k-root" &&
       defItems.first { $0.id == "proc-9902" }?.effort == nil,
       "Raw kimi without -m must inherit default model")
+check(defItems.first { $0.id == "proc-9903" }?.model == "claude-opus-4-7" &&
+      defItems.first { $0.id == "proc-9903" }?.effort == "high",
+      "Raw claude without -m must inherit settings.json model & effort")
 check(defItems.first { $0.id == "proc-9904" }?.model == "explicit-override",
       "Explicit -m on raw process must win over default")
 

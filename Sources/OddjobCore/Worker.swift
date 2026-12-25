@@ -1,11 +1,13 @@
 import Foundation
 
 enum Worker: String, Codable {
-    case codex, agy, opencode, zcode, mcode, kimi
+    case codex, claude, dsh, agy, opencode, zcode, mcode, kimi
 
     var name: String {
         switch self {
         case .codex: "Codex"
+        case .claude: "Claude Code"
+        case .dsh: "DeepSeek Harness"
         case .agy: "Antigravity CLI"
         case .opencode: "OpenCode"
         case .zcode: "ZCode"
@@ -30,14 +32,14 @@ enum Worker: String, Codable {
     }
 
     func validate(model: String, effort: String, extra: [String]) throws {
-        if self == .zcode && !model.isEmpty {
+        if (self == .zcode || self == .dsh) && !model.isEmpty {
             throw WatchError("\(name) 使用客户端配置的模型，不支持 --model")
         }
         if !effort.isEmpty {
-            guard [.codex, .agy, .mcode].contains(self) else { throw WatchError("\(name) 不支持 --effort") }
+            guard [.codex, .claude, .agy, .mcode].contains(self) else { throw WatchError("\(name) 不支持 --effort") }
             guard effort.wholeMatch(of: /[A-Za-z0-9_-]+/) != nil else { throw WatchError("无效的 --effort 参数") }
         }
-        if !extra.isEmpty && ![.codex, .agy, .kimi].contains(self) {
+        if !extra.isEmpty && ![.codex, .claude, .dsh, .agy, .kimi].contains(self) {
             throw WatchError("\(name) 不支持 --extra-dir")
         }
     }

@@ -16,6 +16,31 @@ fi
 codesign --verify --deep --strict "$DEV"
 python3 "$HERE/Tests/dispatch_checks.py" "$DEV/Contents/Helpers/oddjob"
 
+for manifest in \
+    "$HERE/plugin.json" \
+    "$HERE/package.json" \
+    "$HERE/.claude-plugin/plugin.json" \
+    "$HERE/.claude-plugin/marketplace.json" \
+    "$HERE/.codex-plugin/plugin.json" \
+    "$HERE/.agents/plugins/marketplace.json"
+do
+    python3 -m json.tool "$manifest" >/dev/null
+done
+if command -v node >/dev/null 2>&1; then
+    node --input-type=module -e '
+      import { name, inject, apply } from "'"$HERE"'/lib/dsh-plugin.mjs";
+      let factory = null;
+      apply({ skills: { registerProvider: (fn) => { factory = fn; } } });
+      if (name !== "oddjob" || inject[0] !== "skills" || !factory) process.exit(1);
+      const prov = factory();
+      const list = await prov.list();
+      if (list.length !== 1 || list[0].name !== "oddjob" || list[0].rank !== 600) process.exit(1);
+      const def = await prov.get(list[0]);
+      if (!def.content.startsWith("# Oddjob") || def.content.includes("---\nname:")) process.exit(1);
+      console.log("Plugin manifests & DSH skill provider checks PASS");
+    '
+fi
+
 SHOT_DIR=$(mktemp -d "${TMPDIR:-/tmp}/oddjob-shots.XXXXXX")
 trap 'rm -rf "$SHOT_DIR"' EXIT
 "$DEV/Contents/MacOS/OddjobDev" --render-screenshots "$SHOT_DIR"

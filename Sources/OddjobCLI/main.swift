@@ -4,7 +4,7 @@ import Foundation
 private let help = """
 oddjob launch --job-id ID --repo DIR (--worktree DIR|auto | --new-worktree) --prompt-file FILE
     [--return-to opencode|codex|antigravity|wait] [--session-id ID]
-    [--runner codex|agy|opencode|zcode|mcode|kimi]
+    [--runner codex|claude|dsh|agy|opencode|zcode|mcode|kimi]
     [--model NAME] [--effort LEVEL] [--timeout SECONDS]
     [--verify COMMAND] [--verify-retries 0|1|2] [--verify-timeout SECONDS]
     [--extra-dir DIR ...] [--jobs-dir DIR] [--git-worktree DIR] [--skip-git-repo-check]
@@ -17,9 +17,9 @@ oddjob wait-idle [--fail-if-busy]
 oddjob retry JOB_DIR
 
 执行器参数说明：
-  --model:     codex|opencode|mcode|kimi 可选，agy 必填，zcode 不支持。
-  --effort:    仅 codex|agy|mcode 支持。
-  --extra-dir: 仅 codex|agy|kimi 支持。
+  --model:     codex|claude|opencode|mcode|kimi 可选，agy 必填，dsh|zcode 不支持。
+  --effort:    仅 codex|claude|agy|mcode 支持。
+  --extra-dir: 仅 codex|claude|dsh|agy|kimi 支持。
 
 回传路由说明：
   省略 --return-to 时自动识别当前 OPENCODE_SESSION_ID 或 CODEX_THREAD_ID；单独传 --session-id 默认指向 OpenCode。

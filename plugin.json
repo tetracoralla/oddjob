@@ -1,0 +1,15 @@
+{
+  "name": "oddjob",
+  "displayName": "Oddjob",
+  "version": "0.7.0",
+  "description": "Native macOS cross-shell coding agent CLI supervisor: dispatch heavy tasks to isolated Git worktrees across Codex, Claude Code, DeepSeek Harness, Antigravity, OpenCode, Kimi, MiniMax, and ZCode with zero-polling flock barriers and 0-token verification repair.",
+  "logo": "Resources/AppIcon.svg",
+  "author": "OpenAdam",
+  "homepage": "https://github.com/tetracoralla/oddjob",
+  "repository": "https://github.com/tetracoralla/oddjob",
+  "suggestedPrompts": [
+    "Dispatch an isolated worktree job with oddjob to run and fix the test suite",
+    "Show all currently running coding agent jobs across my Mac with oddjob list",
+    "Run two parallel cross-model verification jobs and wait on both with a single oddjob barrier"
+  ]
+}

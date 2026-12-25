@@ -44,7 +44,7 @@ if tool == "opencode" and args[0] == "api":
     sys.exit()
 assert not any(k.startswith("OPENCODE") for k in os.environ)
 assert not any(k.startswith("ANTIGRAVITY_") for k in os.environ)
-assert all(k not in os.environ for k in ["CODEX_THREAD_ID","CODEX_SESSION_ID","KIMI_CODE_SESSION_ID","AGY_CONVERSATION_ID"])
+assert all(k not in os.environ for k in ["CODEX_THREAD_ID","CODEX_SESSION_ID","CLAUDECODE","CLAUDE_CODE_ENTRYPOINT","CLAUDE_CODE_SESSION_ID","DSH_SESSION_ID","KIMI_CODE_SESSION_ID","AGY_CONVERSATION_ID"])
 assert os.getcwd() == str(root / "sample repo") or pathlib.Path(os.getcwd()).parent == (root / "sample repo-worktrees")
 if tool not in ("codex", "agy"):
     (root / (tool + ".args")).write_text(json.dumps(args))
@@ -72,6 +72,27 @@ if tool not in ("codex", "agy"):
                 print("opencode repaired")
                 sys.exit()
             assert args[-1] == "test-only prompt"
+        elif tool == "claude":
+            assert "--dangerously-skip-permissions" in args and value("--output-format") == "text"
+            if "--continue" in args:
+                assert "自动验收命令未通过" in value("-p")
+                (root / "claude.repair_args").write_text(json.dumps(args))
+                if (root / "fix_on_repair").exists():
+                    (pathlib.Path(os.getcwd()) / "verify_ok.flag").write_text("fixed\\n")
+                print("claude repaired")
+                sys.exit()
+            assert value("-p") == "test-only prompt"
+        elif tool == "dsh":
+            assert value("--profile") == "headless" and value("--permission-mode") == "workspace-write"
+            assert value("--approval-policy") == "never" and args[-1] == "-"
+            stdin_text = sys.stdin.read()
+            if "自动验收命令未通过" in stdin_text:
+                (root / "dsh.repair_args").write_text(json.dumps(args))
+                if (root / "fix_on_repair").exists():
+                    (pathlib.Path(os.getcwd()) / "verify_ok.flag").write_text("fixed\\n")
+                print("dsh repaired")
+                sys.exit()
+            assert stdin_text == "test-only prompt"
         elif tool == "zcode":
             assert value("--mode") == "build" and pathlib.Path(value("--cwd")).samefile(os.getcwd())
             if "--continue" in args:
@@ -150,7 +171,7 @@ sys.exit(3 if (root / "exit3").exists() else 0)
 def setup(root):
     tools = root / ".local/bin"
     tools.mkdir(parents=True)
-    for tool in ["codex", "agy", "opencode", "kimi", "mcode", "zcode"]:
+    for tool in ["codex", "claude", "dsh", "agy", "opencode", "kimi", "mcode", "zcode"]:
         path = tools / tool
         path.write_text(STUB)
         path.chmod(0o755)
@@ -675,6 +696,7 @@ else:
         opencode_stub.chmod(0o755)
         try:
             for r_name, extra_flags in [
+                ("claude", ["--model", "claude-opus-4-7", "--effort", "high"]),
                 ("agy", ["--model", "local-high"]),
                 ("opencode", []),
                 ("mcode", []),
@@ -687,6 +709,21 @@ else:
                 r_args = json.loads((root / f"{r_name}.repair_args").read_text())
                 assert "--continue" in r_args, (r_name, r_args)
                 flag_file.unlink(missing_ok=True)
+
+            # DeepSeek Harness (dsh): reject --model, auto-grant shared repo .git on --new-worktree, and verify repair
+            run("launch", *common, "--job-id", "bad-dsh-model", "--runner", "dsh", "--model", "x", "--return-to", "wait", fail=True)
+            dsh_wt_res = run("launch", "--job-id", "verify-dsh-heal", "--repo", common[1], "--new-worktree",
+                             "--prompt-file", common[5], "--runner", "dsh", "--return-to", "wait",
+                             "--verify", "test -f verify_ok.flag", "--verify-retries", "1", timeout=4)
+            dsh_wt = Path(dsh_wt_res["worktree"])
+            dsh_brief = run("wait", "--brief", dsh_wt_res["job_dir"], timeout=10)
+            assert dsh_brief["exit_code"] == 0 and dsh_brief["verify_status"] == "passed" and dsh_brief["verify_attempts"] == 1, dsh_brief
+            dsh_args = json.loads((root / "dsh.repair_args").read_text())
+            assert "--add-dir" in dsh_args, dsh_args
+            dsh_git_dir = Path(dsh_args[dsh_args.index("--add-dir") + 1]).resolve()
+            assert dsh_git_dir == (Path(common[1]) / ".git").resolve(), (dsh_git_dir, common[1])
+            subprocess.run(["/usr/bin/git", "-C", common[1], "worktree", "remove", "--force", str(dsh_wt)], check=True)
+            subprocess.run(["/usr/bin/git", "-C", common[1], "branch", "-D", "exp/verify-dsh-heal"], check=True)
         finally:
             opencode_stub.unlink(missing_ok=True)
     finally:
@@ -715,13 +752,17 @@ else:
     finally:
         env.pop("ODDJOB_HOME", None)
 
-    # Read-only default client config resolution for codex and kimi (no hardcoded model versions)
+    # Read-only default client config resolution for codex, claude, and kimi (plus nested CLAUDECODE env strip)
     codex_cfg = root / ".codex/config.toml"
+    claude_cfg = root / ".claude/settings.json"
     kimi_cfg = root / ".kimi-code/config.toml"
-    for p in (codex_cfg, kimi_cfg):
+    for p in (codex_cfg, claude_cfg, kimi_cfg):
         p.parent.mkdir(parents=True, exist_ok=True)
     codex_cfg.write_text('model = "cfg-codex-model"\nmodel_reasoning_effort = "high"\n\n[profiles.x]\nmodel = "trap"\n')
+    claude_cfg.write_text(json.dumps({"model": "claude-opus-4-7", "effortLevel": "high"}))
     kimi_cfg.write_text('default_model = "kimi-code/cfg-kimi"\n\n[secondary_model]\ndefault_model = "kimi-code/trap"\n')
+    env["CLAUDECODE"] = "1"
+    env["DSH_SESSION_ID"] = "ses_parent_dsh"
     try:
         dc_res = run("launch", "--job-id", "default-codex", *common, "--runner", "codex", "--return-to", "wait", timeout=4)
         assert dc_res["model"] == "cfg-codex-model" and dc_res["effort"] == "high", dc_res
@@ -732,6 +773,15 @@ else:
         assert 'model_reasoning_effort="high"' in dc_args
         assert run("status", dc_job)["model"] == "cfg-codex-model"
 
+        dcl_res = run("launch", "--job-id", "default-claude", *common, "--runner", "claude", "--return-to", "wait", timeout=4)
+        assert dcl_res["model"] == "claude-opus-4-7" and dcl_res["effort"] == "high", dcl_res
+        dcl_job = Path(dcl_res["job_dir"])
+        run("wait", "--brief", dcl_job, timeout=8)
+        dcl_args = json.loads((root / "claude.args").read_text())
+        assert dcl_args[dcl_args.index("--model") + 1] == "claude-opus-4-7"
+        assert dcl_args[dcl_args.index("--effort") + 1] == "high"
+        assert run("status", dcl_job)["model"] == "claude-opus-4-7"
+
         dk_res = run("launch", "--job-id", "default-kimi", *common, "--runner", "kimi", "--return-to", "wait", timeout=4)
         assert dk_res["model"] == "kimi-code/cfg-kimi" and dk_res["effort"] == "", dk_res
         dk_job = Path(dk_res["job_dir"])
@@ -740,9 +790,11 @@ else:
         assert dk_args[dk_args.index("--model") + 1] == "kimi-code/cfg-kimi"
         assert run("status", dk_job)["model"] == "kimi-code/cfg-kimi"
     finally:
-        for p in (codex_cfg, kimi_cfg):
+        env.pop("CLAUDECODE", None)
+        env.pop("DSH_SESSION_ID", None)
+        for p in (codex_cfg, claude_cfg, kimi_cfg):
             p.unlink(missing_ok=True)
-    print("Default model config & ODDJOB_HOME checks PASS (codex/kimi root TOML)")
+    print("Default model config & ODDJOB_HOME checks PASS (codex/claude/kimi)")
 
 
 if __name__ == "__main__":

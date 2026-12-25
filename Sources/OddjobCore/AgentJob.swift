@@ -43,6 +43,7 @@ package struct AgentJob: Sendable {
             .map(String.init).filter { $0.hasPrefix("/") }
         dirs += [home.appendingPathComponent(".local/bin").path, "/opt/homebrew/bin", "/usr/local/bin"]
         if name == "agy" { dirs.append("/Applications/Gemini.app/Contents/Helpers") }
+        if name == "claude" { dirs.append(home.appendingPathComponent(".claude/local").path) }
         if name == "kimi" { dirs.append(home.appendingPathComponent(".kimi-code/bin").path) }
         for dir in dirs {
             let path = "\(dir)/\(name)"

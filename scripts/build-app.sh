@@ -5,6 +5,7 @@ set -eu
 cd "$(dirname "$0")/.."
 INSTALL=0
 FAIL_IF_BUSY=0
+PACKAGE_OUT=""
 case "$#:${1:-}:${2:-}" in
     0::)
         DIR="$PWD/dist"
@@ -29,10 +30,18 @@ case "$#:${1:-}:${2:-}" in
         EXE=Oddjob
         ID=dev.openadam.oddjob
         ;;
-    *) echo "usage: $0 [--install [--fail-if-busy]]" >&2; exit 2 ;;
+    2:--package:*)
+        PACKAGE_OUT="$2"
+        DIR="$(mktemp -d "${TMPDIR:-/tmp}/oddjob-pkg.XXXXXX")"
+        NAME="Oddjob"
+        EXE=Oddjob
+        ID=dev.openadam.oddjob
+        ;;
+    *) echo "usage: $0 [--install [--fail-if-busy] | --package OUT.zip]" >&2; exit 2 ;;
 esac
 
 TARGET="$DIR/$NAME.app"
+
 if [ "$INSTALL" -eq 1 ]; then
     CLI="$TARGET/Contents/Helpers/oddjob"
     if { [ -e "$LINK" ] || [ -L "$LINK" ]; } && [ "$(readlink "$LINK")" != "$CLI" ]; then
@@ -52,7 +61,11 @@ swift build -c release --arch arm64 --product oddjob
 BIN="$(swift build -c release --arch arm64 --show-bin-path)"
 mkdir -p "$DIR"
 STAGE=$(mktemp -d "$DIR/.oddjob.XXXXXX")
-trap 'rm -rf "$STAGE"' EXIT
+if [ -n "$PACKAGE_OUT" ]; then
+    trap 'rm -rf "$STAGE" "$DIR"' EXIT
+else
+    trap 'rm -rf "$STAGE"' EXIT
+fi
 APP="$STAGE/$NAME.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Helpers"
 install -m 755 "$BIN/OddjobApp" "$APP/Contents/MacOS/$EXE"
@@ -81,8 +94,8 @@ cat >"$APP/Contents/Info.plist" <<EOF
     <key>CFBundleDisplayName</key><string>$NAME</string>
     <key>CFBundleIconFile</key><string>AppIcon.icns</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.6.4</string>
-    <key>CFBundleVersion</key><string>12</string>
+    <key>CFBundleShortVersionString</key><string>0.7.0</string>
+    <key>CFBundleVersion</key><string>13</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSPrincipalClass</key><string>NSApplication</string>
@@ -141,6 +154,15 @@ _ = try FileManager.default.replaceItemAt(urls[0], withItemAt: urls[1])
 SWIFT
 else
     mv "$APP" "$TARGET"
+fi
+
+if [ -n "$PACKAGE_OUT" ]; then
+    mkdir -p "$(dirname "$PACKAGE_OUT")"
+    rm -f "$PACKAGE_OUT"
+    /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$TARGET" "$PACKAGE_OUT"
+    rm -rf "$DIR"
+    echo "Packaged: $PACKAGE_OUT"
+    exit 0
 fi
 
 if [ "$INSTALL" -eq 1 ]; then

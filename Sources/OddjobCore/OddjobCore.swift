@@ -944,6 +944,18 @@ public final class OddjobCollector: @unchecked Sendable {
             }
             let toml = parseRootTomlStrings(at: dir.appendingPathComponent("config.toml"))
             return (sanitizeDefaultModel(toml["model"]), sanitizeDefaultEffort(toml["model_reasoning_effort"]))
+        case "claude":
+            let dir: URL
+            if let custom = environment["CLAUDE_CONFIG_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+                dir = URL(fileURLWithPath: (custom as NSString).expandingTildeInPath, isDirectory: true)
+            } else {
+                dir = home.appendingPathComponent(".claude", isDirectory: true)
+            }
+            guard let data = try? Data(contentsOf: dir.appendingPathComponent("settings.json")),
+                  let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                return (nil, nil)
+            }
+            return (sanitizeDefaultModel(dict["model"] as? String), sanitizeDefaultEffort(dict["effortLevel"] as? String))
         case "kimi":
             let fm = FileManager.default
             let primary = home.appendingPathComponent(".kimi-code/config.toml")
@@ -962,7 +974,7 @@ public final class OddjobCollector: @unchecked Sendable {
         now: Date
     ) -> (model: String?, effort: String?) {
         guard let home = clientConfigHome else { return (nil, nil) }
-        guard runner == "codex" || runner == "kimi" else { return (nil, nil) }
+        guard runner == "codex" || runner == "claude" || runner == "kimi" else { return (nil, nil) }
         let ts = now.timeIntervalSince1970
         let cacheKey = "\(home.standardizedFileURL.path)|\(runner)"
         lock.lock()
@@ -1192,6 +1204,16 @@ public final class OddjobCollector: @unchecked Sendable {
                 explicitCwd: nil,
                 title: nil,
                 effort: effort
+            )
+        }
+        if effectiveExe == "dsh" &&
+            (args.first == "headless" || flagValue(args, short: nil, long: "--profile") == "headless") {
+            return RawAgentMatch(
+                runner: "dsh",
+                model: nil,
+                explicitCwd: nil,
+                title: nil,
+                effort: nil
             )
         }
         if (effectiveExe == "zcode" || effectiveExe == "zcode.cjs") &&

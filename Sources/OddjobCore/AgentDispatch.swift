@@ -583,6 +583,8 @@ package enum AgentDispatch {
             !key.hasPrefix("ANTIGRAVITY_") &&
             !["CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_TOOL_CALL_ID", "CODEX_INTERNAL_ORIGINATOR_OVERRIDE",
               "CODEX_TASK_WORKSPACE_VERIFYING_IDENTITY", "CODEX_SHELL", "CODEX_PERMISSION_PROFILE",
+              "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT", "CLAUDE_CODE_SESSION_ID",
+              "DSH_SESSION_ID",
               "KIMI_CODE_SESSION_ID", "KIMI_CODE_WORKSPACE_ID", "GEMINI_SESSION_ID", "AGY_CONVERSATION_ID",
               "ZCODE_SESSION_ID", "MCODE_SESSION_ID"].contains(key)
         }
@@ -644,6 +646,24 @@ package enum AgentDispatch {
         func prompt() throws -> String { try String(contentsOf: actualPromptFile, encoding: .utf8) }
         let model = meta.model.isEmpty ? [] : ["--model", meta.model]
         switch meta.runner {
+        case .claude:
+            if isRepair { args.append("--continue") }
+            args += model
+            if !meta.effort.isEmpty { args += ["--effort", meta.effort] }
+            args += ["--dangerously-skip-permissions", "--output-format", "text"]
+            args += extra + ["-p", try prompt()]
+        case .dsh:
+            var dshDirs = meta.extra_dirs
+            if !meta.skip_git_repo_check, !meta.repo.isEmpty, meta.repo != meta.worktree {
+                let sharedGit = meta.repo + "/.git"
+                if FileManager.default.fileExists(atPath: sharedGit),
+                   !dshDirs.contains(sharedGit), !dshDirs.contains(meta.repo) {
+                    dshDirs.insert(sharedGit, at: 0)
+                }
+            }
+            args += ["--profile", "headless", "--permission-mode", "workspace-write", "--approval-policy", "never"]
+            args += dshDirs.flatMap { ["--add-dir", $0] } + ["-"]
+            stdinPath = actualPromptFile.path
         case .agy:
             if isRepair { args.append("--continue") }
             args += ["--model", meta.model]

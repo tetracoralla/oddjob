@@ -1,0 +1,41 @@
+{
+  "name": "oddjob",
+  "version": "0.7.0",
+  "description": "Dispatch and supervise headless coding agent CLIs in isolated Git worktrees on macOS with zero-polling flock barriers and 0-token verification repair.",
+  "author": {
+    "name": "OpenAdam",
+    "email": "oldcloudwong@gmail.com",
+    "url": "https://github.com/tetracoralla"
+  },
+  "homepage": "https://github.com/tetracoralla/oddjob",
+  "repository": "https://github.com/tetracoralla/oddjob",
+  "license": "Apache-2.0",
+  "keywords": [
+    "agent",
+    "codex",
+    "claude-code",
+    "deepseek-harness",
+    "worktree",
+    "supervisor",
+    "macos"
+  ],
+  "interface": {
+    "displayName": "Oddjob",
+    "shortDescription": "Cross-shell coding agent CLI supervisor for macOS",
+    "longDescription": "Delegate heavy coding, verification, and cross-model review slices to headless coding CLIs (Codex, Claude Code, DeepSeek Harness, Antigravity, OpenCode, Kimi, MiniMax, ZCode) in isolated Git worktrees with zero-polling flock barriers and 0-token warm-continue repair.",
+    "developerName": "OpenAdam",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Write"
+    ],
+    "websiteURL": "https://github.com/tetracoralla/oddjob",
+    "defaultPrompt": [
+      "Dispatch an isolated worktree job with oddjob to run and fix the test suite",
+      "Show currently running coding agent jobs across my Mac with oddjob list",
+      "Run two parallel cross-model verification jobs and wait on both with a single oddjob barrier"
+    ],
+    "composerIcon": "./Resources/AppIcon.svg",
+    "logo": "./Resources/AppIcon.svg",
+    "brandColor": "#0F172A"
+  }
+}
