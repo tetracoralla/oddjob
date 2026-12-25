@@ -7,17 +7,17 @@ Native macOS (**Swift 6 / SwiftUI, zero third-party dependencies**) cross-shell 
 > *Swarm it across coding CLIs — without burning 50× context or melting your Mac.*
 
 <p align="center">
-  <img src="docs/images/monitor-active-light.png" alt="Oddjob active monitor window" width="680" />
+  <img src="docs/images/monitor-active-light.png" alt="Oddjob active monitor window" width="720" />
 </p>
 
 <details>
 <summary>More screenshots (expanded commit timeline &amp; read-only menu-bar popover)</summary>
 
 <p align="center">
-  <img src="docs/images/monitor-expanded-light.png" alt="Oddjob expanded job detail and commits" width="680" />
+  <img src="docs/images/monitor-expanded-light.png" alt="Oddjob expanded job detail and commits" width="720" />
 </p>
 <p align="center">
-  <img src="docs/images/menubar-dropdown-light.png" alt="Oddjob read-only menu-bar popover" width="388" />
+  <img src="docs/images/menubar-dropdown-light.png" alt="Oddjob read-only menu-bar popover" width="396" />
 </p>
 
 </details>

@@ -1,45 +1,72 @@
 import Foundation
 import SwiftUI
 
-enum LucideGlyphKind: CaseIterable {
+enum LucideGlyphKind: CaseIterable, Sendable {
     case activity
-    case folder
-    case search
+    case appWindowMac
     case chevronDown
     case chevronRight
+    case eye
+    case folder
     case gitBranch
+    case history
+    case power
+    case search
     case triangleAlert
     case x
 
-    // Upstream lucide-react v1.66.0 official 24x24 geometry.
+    // Verbatim upstream Lucide (v1.66.0 / v1.96.0) official 24x24 geometry.
     var shapes: [LucideShape] {
         switch self {
-        case .activity:
+        case .activity: // lucide: activity
             return [.path("M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2")]
-        case .folder:
-            return [.path("M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z")]
-        case .search:
+        case .appWindowMac: // lucide: app-window-mac
             return [
-                .circle(cx: 11, cy: 11, r: 8),
-                .path("m21 21-4.34-4.34"),
+                .rect(x: 2, y: 4, width: 20, height: 16, rx: 2),
+                .path("M6 8h.01"),
+                .path("M10 8h.01"),
+                .path("M14 8h.01"),
             ]
-        case .chevronDown:
+        case .chevronDown: // lucide: chevron-down
             return [.path("m6 9 6 6 6-6")]
-        case .chevronRight:
+        case .chevronRight: // lucide: chevron-right
             return [.path("m9 18 6-6-6-6")]
-        case .gitBranch:
+        case .eye: // lucide: eye
+            return [
+                .path("M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"),
+                .circle(cx: 12, cy: 12, r: 3),
+            ]
+        case .folder: // lucide: folder
+            return [.path("M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z")]
+        case .gitBranch: // lucide: git-branch
             return [
                 .path("M15 6a9 9 0 0 0-9 9V3"),
                 .circle(cx: 18, cy: 6, r: 3),
                 .circle(cx: 6, cy: 18, r: 3),
             ]
-        case .triangleAlert:
+        case .history: // lucide: history
+            return [
+                .path("M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"),
+                .path("M3 3v5h5"),
+                .path("M12 7v5l4 2"),
+            ]
+        case .power: // lucide: power
+            return [
+                .path("M12 2v10"),
+                .path("M18.4 6.6a9 9 0 1 1-12.77.04"),
+            ]
+        case .search: // lucide: search
+            return [
+                .circle(cx: 11, cy: 11, r: 8),
+                .path("m21 21-4.34-4.34"),
+            ]
+        case .triangleAlert: // lucide: triangle-alert
             return [
                 .path("m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"),
                 .path("M12 9v4"),
                 .path("M12 17h.01"),
             ]
-        case .x:
+        case .x: // lucide: x
             return [
                 .path("M18 6 6 18"),
                 .path("m6 6 12 12"),
@@ -57,7 +84,7 @@ enum LucideGlyphKind: CaseIterable {
     }
 }
 
-enum LucideShape {
+enum LucideShape: Sendable {
     case path(String)
     case circle(cx: CGFloat, cy: CGFloat, r: CGFloat)
     case rect(x: CGFloat, y: CGFloat, width: CGFloat, height: CGFloat, rx: CGFloat)
@@ -288,7 +315,8 @@ struct SVGPathParser {
 struct LucideIcon: View {
     let kind: LucideGlyphKind
     var size: CGFloat = 14
-    var lineWidth: CGFloat = 1.5
+    /// Stroke weight in Lucide's native 24×24 viewBox space (scaled proportionally by `size / 24`).
+    var lineWidth: CGFloat = 1.75
 
     var body: some View {
         Canvas { ctx, canvasSize in
@@ -301,7 +329,8 @@ struct LucideIcon: View {
             for shape in kind.shapes {
                 _ = shape.append(to: &path, map: { CGPoint(x: ox + $0 * s, y: oy + $1 * s) }, scale: s)
             }
-            let style = StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round)
+            let actualStroke = max(0.95, lineWidth * s)
+            let style = StrokeStyle(lineWidth: actualStroke, lineCap: .round, lineJoin: .round)
             ctx.stroke(path, with: .foreground, style: style)
         }
         .frame(width: size, height: size)

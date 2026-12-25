@@ -15,11 +15,11 @@ let noisyCommands = [
     "/Applications/ChatGPT.app/Contents/Frameworks/Codex Framework.framework/Helpers/Codex (Aperitif Renderer) --type=renderer",
     "/Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper (Renderer).app/Contents/MacOS/Antigravity Helper",
     "/Applications/Antigravity.app/Contents/Resources/bin/language_server --standalone",
-    "/Users/user/Library/Application Support/rune-opencode.stable/cli/opencode-cli serve --service",
+    "/Applications/OpenCode.app/Contents/Resources/cli/opencode-cli serve --service",
     "/opt/homebrew/bin/codex app-server --analytics-default-enabled",
     "/opt/homebrew/bin/codex exec-server --concurrent-requests 32",
     "/usr/bin/caffeinate -i /opt/homebrew/bin/codex exec -C /tmp/wt -m gpt-5.4 -",
-    "/Users/user/.local/bin/opencode api post /api/session/ses_123/synthetic",
+    "/usr/local/bin/opencode api post /api/session/ses_123/synthetic",
 ]
 for noisy in noisyCommands {
     check(OddjobCollector.classifyRawAgentCommand(noisy) == nil, "Expected noise rejected: \(noisy)")
@@ -31,7 +31,7 @@ check(codexMatch?.runner == "codex" && codexMatch?.model == "gpt-5.4" && codexMa
 let agyMatch = OddjobCollector.classifyRawAgentCommand("/Applications/Gemini.app/Contents/Helpers/agy --model gemini-2.5-pro --dangerously-skip-permissions -p 'Cut bytes'")
 check(agyMatch?.runner == "agy" && agyMatch?.model == "gemini-2.5-pro", "agy -p parse")
 
-let claudeMatch = OddjobCollector.classifyRawAgentCommand("/Users/user/.local/bin/claude -p 'Fix bug' --model claude-sonnet-4 --effort high")
+let claudeMatch = OddjobCollector.classifyRawAgentCommand("/usr/local/bin/claude -p 'Fix bug' --model claude-sonnet-4 --effort high")
 check(claudeMatch?.runner == "claude" && claudeMatch?.model == "claude-sonnet-4" && claudeMatch?.effort == "high", "claude -p parse")
 
 let dshMatch1 = OddjobCollector.classifyRawAgentCommand("/usr/local/bin/dsh --profile headless --approval-policy never -")
@@ -509,9 +509,9 @@ let defProcs: [OSProcessEntry] = [
     OSProcessEntry(pid: 9901, ppid: 1, cpuPercent: 1.0, rssKB: 64_000, elapsedSeconds: 30, elapsedRaw: "00:30",
                    command: "/opt/homebrew/bin/codex exec -C \(repoDir.path) -"),
     OSProcessEntry(pid: 9902, ppid: 1, cpuPercent: 1.0, rssKB: 64_000, elapsedSeconds: 30, elapsedRaw: "00:30",
-                   command: "/Users/user/.kimi-code/bin/kimi -p 'audit'"),
+                   command: "/opt/kimi-code/bin/kimi -p 'audit'"),
     OSProcessEntry(pid: 9903, ppid: 1, cpuPercent: 1.0, rssKB: 64_000, elapsedSeconds: 30, elapsedRaw: "00:30",
-                   command: "/Users/user/.local/bin/claude -p 'audit'"),
+                   command: "/usr/local/bin/claude -p 'audit'"),
     OSProcessEntry(pid: 9904, ppid: 1, cpuPercent: 1.0, rssKB: 64_000, elapsedSeconds: 30, elapsedRaw: "00:30",
                    command: "/opt/homebrew/bin/codex exec -C \(repoDir.path) -m explicit-override -"),
 ]

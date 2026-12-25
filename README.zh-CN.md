@@ -7,17 +7,17 @@
 > *Swarm it across coding CLIs — without burning 50× context or melting your Mac.*
 
 <p align="center">
-  <img src="docs/images/monitor-active-light.png" alt="Oddjob 运行中观察窗" width="680" />
+  <img src="docs/images/monitor-active-light.png" alt="Oddjob 运行中观察窗" width="720" />
 </p>
 
 <details>
 <summary>更多截图（展开提交时间线与纯只读菜单栏浮窗）</summary>
 
 <p align="center">
-  <img src="docs/images/monitor-expanded-light.png" alt="Oddjob 展开详情与提交记录" width="680" />
+  <img src="docs/images/monitor-expanded-light.png" alt="Oddjob 展开详情与提交记录" width="720" />
 </p>
 <p align="center">
-  <img src="docs/images/menubar-dropdown-light.png" alt="Oddjob 纯只读菜单栏浮窗" width="388" />
+  <img src="docs/images/menubar-dropdown-light.png" alt="Oddjob 纯只读菜单栏浮窗" width="396" />
 </p>
 
 </details>

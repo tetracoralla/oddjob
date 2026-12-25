@@ -2,19 +2,20 @@ import AppKit
 import OddjobCore
 import SwiftUI
 
-// MARK: - Store
+// MARK: - Static Snapshot Environment Key
 
-enum MonitorTab: Int, CaseIterable {
-    case active = 0
-    case history = 1
+private struct OddjobStaticSnapshotKey: EnvironmentKey {
+    static let defaultValue = false
+}
 
-    var title: String {
-        switch self {
-        case .active: return "进行中"
-        case .history: return "历史"
-        }
+extension EnvironmentValues {
+    var oddjobStaticSnapshot: Bool {
+        get { self[OddjobStaticSnapshotKey.self] }
+        set { self[OddjobStaticSnapshotKey.self] = newValue }
     }
 }
+
+// MARK: - Store
 
 private final class DirectoryWatchHub: @unchecked Sendable {
     private let queue = DispatchQueue(label: "dev.openadam.oddjob.dir-watch", qos: .utility)
@@ -47,9 +48,11 @@ private final class DirectoryWatchHub: @unchecked Sendable {
 final class OddjobStore: ObservableObject {
     @Published var items: [AgentSessionItem] = []
     @Published private(set) var scanError: String?
-    @Published var tab: MonitorTab = .active
+    @Published var isHistoryPresented = false
+    @Published var isZenCleared = false
     @Published var query: String = ""
     @Published var expandedID: AgentSessionItem.ID?
+    @Published var expandedHistoryID: AgentSessionItem.ID?
     @Published var isWindowVisible = false
     @Published var isMenuVisible = false
     @Published var detailCache: [String: AgentJobDetail] = [:]
@@ -93,9 +96,7 @@ final class OddjobStore: ObservableObject {
             .sorted { $0.sortTimestamp > $1.sortTimestamp }
     }
 
-    var liveCount: Int {
-        liveItems.count
-    }
+    var liveCount: Int { liveItems.count }
 
     var menuBarBadgeText: String? {
         liveCount > 0 ? "\(liveCount)" : nil
@@ -115,11 +116,11 @@ final class OddjobStore: ObservableObject {
             || (item.activeChildCommand?.lowercased().contains(q) ?? false)
     }
 
-    var filteredLiveItems: [AgentSessionItem] { liveItems }
     var filteredHistoryItems: [AgentSessionItem] { historyItems.filter(matchesQuery) }
 
     var pollInterval: TimeInterval {
-        (isWindowVisible || isMenuVisible || !liveItems.isEmpty) ? 2.5 : 30.0
+        if isWindowVisible || isMenuVisible { return 2.5 }
+        return liveItems.isEmpty ? 30.0 : 15.0
     }
 
     private func scheduleWatcherRefresh() {
@@ -160,11 +161,55 @@ final class OddjobStore: ObservableObject {
         }
     }
 
+    func openHistory() {
+        isZenCleared = false
+        isHistoryPresented = true
+    }
+
+    func closeHistory() {
+        isHistoryPresented = false
+        expandedHistoryID = nil
+    }
+
+    func toggleZenClear() {
+        if !isZenCleared {
+            isHistoryPresented = false
+            expandedID = nil
+            expandedHistoryID = nil
+            isZenCleared = true
+        } else {
+            isZenCleared = false
+        }
+    }
+
+    func handleEscape() {
+        if isHistoryPresented {
+            if !query.isEmpty {
+                query = ""
+            } else {
+                closeHistory()
+            }
+        } else if expandedID != nil {
+            expandedID = nil
+        } else if isZenCleared {
+            isZenCleared = false
+        }
+    }
+
     func toggleExpanded(_ item: AgentSessionItem) {
         if expandedID == item.id {
             expandedID = nil
         } else {
             expandedID = item.id
+            loadDetailIfNeeded(for: item)
+        }
+    }
+
+    func toggleHistoryExpanded(_ item: AgentSessionItem) {
+        if expandedHistoryID == item.id {
+            expandedHistoryID = nil
+        } else {
+            expandedHistoryID = item.id
             loadDetailIfNeeded(for: item)
         }
     }
@@ -220,53 +265,105 @@ final class OddjobStore: ObservableObject {
     }
 }
 
-// MARK: - Theme & Read-Only Display Helpers
+// MARK: - Gallery Minimalist Line-Art Theme (Aligned with Restpad)
 
-private enum DeskTheme {
-    static let canvasLight = Color(red: 0xF7 / 255, green: 0xF8 / 255, blue: 0xFA / 255)
-    static let canvasDark = Color(red: 0x12 / 255, green: 0x14 / 255, blue: 0x19 / 255)
-    static let cardDark = Color(red: 0x1A / 255, green: 0x1D / 255, blue: 0x24 / 255)
-    static let cardDarkHover = Color(red: 0x20 / 255, green: 0x24 / 255, blue: 0x2D / 255)
-    static let inkLight = Color(red: 0x0F / 255, green: 0x17 / 255, blue: 0x2A / 255)
-    static let inkDark = Color(red: 0xE6 / 255, green: 0xEA / 255, blue: 0xF2 / 255)
+private enum GalleryTheme {
+    // Pure gallery-white canvas (Light) & obsidian drafting slate (Dark)
+    static let canvasLightCenter = Color.white
+    static let canvasLightEdge = Color(red: 0.969, green: 0.976, blue: 0.988) // #F7F9FC
+    static let canvasDarkCenter = Color(red: 0.055, green: 0.067, blue: 0.090) // #0E1117
+    static let canvasDarkEdge = Color(red: 0.035, green: 0.043, blue: 0.063) // #090B10
 
-    static func canvas(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? canvasDark : canvasLight
+    // Signal accents
+    static let emerald = Color(red: 0.020, green: 0.588, blue: 0.412) // #059669
+    static let cobalt = Color(red: 0.000, green: 0.400, blue: 1.000) // #0066FF
+    static let amber = Color(red: 0.851, green: 0.467, blue: 0.024) // #D97706
+    static let coral = Color(red: 0.882, green: 0.114, blue: 0.282) // #E11D48
+
+    static func canvasGradient(_ scheme: ColorScheme) -> RadialGradient {
+        RadialGradient(
+            colors: scheme == .dark
+                ? [canvasDarkCenter, canvasDarkEdge]
+                : [canvasLightCenter, canvasLightEdge],
+            center: UnitPoint(x: 0.5, y: 0.46),
+            startRadius: 20,
+            endRadius: 480
+        )
     }
 
-    static func card(_ scheme: ColorScheme, hovering: Bool = false) -> Color {
-        if scheme == .dark { return hovering ? cardDarkHover : cardDark }
-        return hovering ? Color(red: 0xFE / 255, green: 0xFE / 255, blue: 0xFF / 255) : .white
+    static func canvasBase(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? canvasDarkCenter : canvasLightCenter
+    }
+
+    static func surface(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(red: 0.078, green: 0.094, blue: 0.129) : .white
+    }
+
+    static func pillFill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.098, green: 0.118, blue: 0.160).opacity(0.95)
+            : Color.white.opacity(0.95)
+    }
+
+    static func subtleFill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color.white.opacity(0.05)
+            : Color(red: 0.969, green: 0.976, blue: 0.988)
+    }
+
+    static func hoverBand(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color.white.opacity(0.038)
+            : Color(red: 0.962, green: 0.972, blue: 0.986)
     }
 
     static func ink(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? inkDark : inkLight
+        scheme == .dark
+            ? Color(red: 0.910, green: 0.925, blue: 0.957) // #E8ECF4
+            : Color(red: 0.067, green: 0.094, blue: 0.153) // #111827
     }
 
-    static func border(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color.white.opacity(0.075) : Color(red: 0.06, green: 0.09, blue: 0.16).opacity(0.065)
+    static func inkSecondary(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.580, green: 0.639, blue: 0.722) // #94A3B8
+            : Color(red: 0.322, green: 0.376, blue: 0.467) // #526077
     }
 
-    static func dotColor(for item: AgentSessionItem) -> Color {
-        switch item.status {
-        case .running, .notifying:
-            return Color(red: 0.16, green: 0.72, blue: 0.42)
-        case .stalled:
-            return Color(red: 0.90, green: 0.56, blue: 0.16)
-        case .failed:
-            return Color(red: 0.82, green: 0.36, blue: 0.34)
-        case .delivered, .callbackMissing, .cancelled:
-            if item.status != .cancelled, (item.exitCode ?? 0) != 0 {
-                return Color(red: 0.82, green: 0.36, blue: 0.34)
-            }
-            return Color.secondary.opacity(0.36)
+    static func inkMuted(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.412, green: 0.471, blue: 0.557) // #69788E
+            : Color(red: 0.553, green: 0.608, blue: 0.690) // #8D9BB0
+    }
+
+    static func hairline(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color.white.opacity(0.085)
+            : Color(red: 0.886, green: 0.910, blue: 0.941) // #E2E8F0
+    }
+
+    static func leaderLine(_ scheme: ColorScheme, emphasized: Bool = false) -> Color {
+        if scheme == .dark {
+            return emphasized ? Color.white.opacity(0.30) : Color.white.opacity(0.13)
         }
+        return emphasized
+            ? Color(red: 0.580, green: 0.639, blue: 0.722) // #94A3B8
+            : Color(red: 0.835, green: 0.875, blue: 0.925) // #D5DFEC
     }
 
-    static func cardBorder(scheme: ColorScheme, hovering: Bool) -> Color {
-        hovering ? Color.primary.opacity(0.12) : border(scheme)
+    static func pillShadow(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color.black.opacity(0.36)
+            : Color(red: 0.059, green: 0.090, blue: 0.165).opacity(0.065)
+    }
+
+    static func modalShadow(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color.black.opacity(0.55)
+            : Color(red: 0.059, green: 0.090, blue: 0.165).opacity(0.13)
     }
 }
+
+// MARK: - Formatting & Display Helpers
 
 private func memoryLabel(_ mb: Double) -> String {
     if mb >= 1024.0 { return String(format: "%.2f GB", mb / 1024.0) }
@@ -355,6 +452,8 @@ private func splitCommitLine(_ raw: String) -> (sha: String, subject: String) {
     return ("", trimmed)
 }
 
+// MARK: - Hit Frame Tracking
+
 final class HitFrameRecorder {
     var frames: [String: CGRect] = [:]
 }
@@ -377,142 +476,530 @@ private struct HitFrameModifier: ViewModifier {
     }
 }
 
-// MARK: - Read-Only Shell-First Row Card
+// MARK: - Instant Floating Whisper Tooltip (Zero Hit-Testing Interference)
 
-private struct SessionRowCard: View {
+private struct SpatialWhisperTooltipModifier: ViewModifier {
+    let text: String?
+    let edge: VerticalEdge
+    let anchor: HorizontalAlignment
+
+    @Environment(\.oddjobStaticSnapshot) private var staticSnapshot
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isHovered = false
+    @State private var showTip = false
+    @State private var hoverTask: Task<Void, Never>?
+
+    private var overlayAlignment: Alignment {
+        switch (edge, anchor) {
+        case (.bottom, .leading): return .bottomLeading
+        case (.bottom, .trailing): return .bottomTrailing
+        case (.bottom, _): return .bottom
+        case (.top, .leading): return .topLeading
+        case (.top, .trailing): return .topTrailing
+        case (.top, _): return .top
+        }
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .onHover { over in
+                isHovered = over
+                hoverTask?.cancel()
+                hoverTask = nil
+                if over, !staticSnapshot, let text, !text.isEmpty {
+                    hoverTask = Task { @MainActor in
+                        do { try await Task.sleep(for: .milliseconds(140)) } catch { return }
+                        withAnimation(.easeOut(duration: 0.12)) { showTip = true }
+                    }
+                } else {
+                    withAnimation(.easeOut(duration: 0.10)) { showTip = false }
+                }
+            }
+            .onDisappear {
+                hoverTask?.cancel()
+                hoverTask = nil
+                showTip = false
+            }
+            .overlay(alignment: overlayAlignment) {
+                if showTip, !staticSnapshot, let text, !text.isEmpty {
+                    Text(text)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(GalleryTheme.ink(colorScheme))
+                        .lineLimit(1)
+                        .fixedSize()
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4.5)
+                        .background(
+                            Capsule()
+                                .fill(GalleryTheme.pillFill(colorScheme))
+                                .shadow(color: GalleryTheme.pillShadow(colorScheme), radius: 10, x: 0, y: 4)
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(GalleryTheme.hairline(colorScheme), lineWidth: 1)
+                        )
+                        .alignmentGuide(.bottom) { d in
+                            edge == .bottom ? d[.top] - 6 : d[.bottom]
+                        }
+                        .alignmentGuide(.top) { d in
+                            edge == .top ? d[.bottom] + 6 : d[.top]
+                        }
+                        .allowsHitTesting(false)
+                        .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                }
+            }
+            .zIndex(isHovered || showTip ? 120 : 0)
+    }
+}
+
+private extension View {
+    func spatialTooltip(
+        _ text: String?,
+        edge: VerticalEdge = .bottom,
+        anchor: HorizontalAlignment = .center
+    ) -> some View {
+        modifier(SpatialWhisperTooltipModifier(text: text, edge: edge, anchor: anchor))
+    }
+}
+
+// MARK: - Drag-to-Move Pure Gallery Canvas Background
+
+private struct CanvasBackgroundView: View {
+    @Environment(\.oddjobStaticSnapshot) private var staticSnapshot
+    let onTapBackground: () -> Void
+
+    var body: some View {
+        if staticSnapshot {
+            Color.clear
+        } else {
+            CanvasBackgroundRepresentable(onTapBackground: onTapBackground)
+        }
+    }
+}
+
+private struct CanvasBackgroundRepresentable: NSViewRepresentable {
+    let onTapBackground: () -> Void
+
+    func makeNSView(context: Context) -> CanvasBackgroundNSView {
+        let view = CanvasBackgroundNSView()
+        view.onTapBackground = onTapBackground
+        return view
+    }
+
+    func updateNSView(_ nsView: CanvasBackgroundNSView, context: Context) {
+        nsView.onTapBackground = onTapBackground
+    }
+}
+
+private final class CanvasBackgroundNSView: NSView {
+    var onTapBackground: (() -> Void)?
+    private var downEvent: NSEvent?
+    private var didDragWindow = false
+
+    override var isOpaque: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        downEvent = event
+        didDragWindow = false
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard !didDragWindow, let down = downEvent else { return }
+        let dx = event.locationInWindow.x - down.locationInWindow.x
+        let dy = event.locationInWindow.y - down.locationInWindow.y
+        guard hypot(dx, dy) >= 3.0 else { return }
+        didDragWindow = true
+        window?.performDrag(with: down)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if !didDragWindow {
+            onTapBackground?()
+        }
+        downEvent = nil
+        didDragWindow = false
+    }
+}
+
+// MARK: - Architectural Line-Art Primitives
+
+private struct OpticalReticle: View {
+    let item: AgentSessionItem
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var isLive: Bool {
+        item.status == .running || item.status == .stalled || item.status == .notifying
+    }
+
+    private var isAbnormalHistory: Bool {
+        guard !isLive, item.status != .cancelled else { return false }
+        return item.status == .failed || item.timedOut || (item.exitCode ?? 0) != 0
+    }
+
+    private var liveAccent: Color {
+        if item.status == .stalled { return GalleryTheme.amber }
+        if item.verifyStatus == "verifying" || item.verifyStatus == "repairing" {
+            return GalleryTheme.cobalt
+        }
+        return GalleryTheme.emerald
+    }
+
+    var body: some View {
+        Canvas { ctx, size in
+            let cx = size.width * 0.5
+            let cy = size.height * 0.5
+
+            if isLive {
+                let accent = liveAccent
+                let outerR: CGFloat = 5.0
+                let outerRect = CGRect(x: cx - outerR, y: cy - outerR, width: outerR * 2, height: outerR * 2)
+                ctx.stroke(
+                    Path(ellipseIn: outerRect),
+                    with: .color(accent.opacity(colorScheme == .dark ? 0.42 : 0.30)),
+                    lineWidth: 0.85
+                )
+                let coreR: CGFloat = 2.1
+                let coreRect = CGRect(x: cx - coreR, y: cy - coreR, width: coreR * 2, height: coreR * 2)
+                ctx.fill(Path(ellipseIn: coreRect), with: .color(accent))
+            } else if item.status == .cancelled {
+                var dash = Path()
+                dash.move(to: CGPoint(x: cx - 3.0, y: cy))
+                dash.addLine(to: CGPoint(x: cx + 3.0, y: cy))
+                ctx.stroke(
+                    dash,
+                    with: .color(GalleryTheme.inkMuted(colorScheme).opacity(0.72)),
+                    style: StrokeStyle(lineWidth: 1.25, lineCap: .round)
+                )
+            } else if isAbnormalHistory {
+                let outerR: CGFloat = 4.6
+                let outerRect = CGRect(x: cx - outerR, y: cy - outerR, width: outerR * 2, height: outerR * 2)
+                ctx.stroke(
+                    Path(ellipseIn: outerRect),
+                    with: .color(GalleryTheme.coral.opacity(colorScheme == .dark ? 0.36 : 0.26)),
+                    lineWidth: 0.85
+                )
+                let coreR: CGFloat = 2.0
+                let coreRect = CGRect(x: cx - coreR, y: cy - coreR, width: coreR * 2, height: coreR * 2)
+                ctx.fill(Path(ellipseIn: coreRect), with: .color(GalleryTheme.coral.opacity(0.84)))
+            } else {
+                let ringR: CGFloat = 2.6
+                let ringRect = CGRect(x: cx - ringR, y: cy - ringR, width: ringR * 2, height: ringR * 2)
+                ctx.stroke(
+                    Path(ellipseIn: ringRect),
+                    with: .color(GalleryTheme.inkMuted(colorScheme).opacity(0.58)),
+                    lineWidth: 1.15
+                )
+            }
+        }
+        .frame(width: 12, height: 12)
+        .accessibilityHidden(true)
+    }
+}
+
+private struct ArchitecturalLeaderLine: View {
+    let emphasized: Bool
+    let isExpanded: Bool
+    let centerFill: Color
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        Canvas { ctx, size in
+            let w = size.width
+            guard w >= 12 else { return }
+            let y = floor(size.height * 0.5) + 0.5
+            let leftX: CGFloat = 2.5
+            let rightX: CGFloat = w - 2.5
+            let strokeColor = GalleryTheme.leaderLine(colorScheme, emphasized: emphasized)
+            let style = StrokeStyle(lineWidth: 0.75, lineCap: .round, lineJoin: .round)
+
+            var line = Path()
+            line.move(to: CGPoint(x: leftX, y: y))
+            line.addLine(to: CGPoint(x: rightX, y: y))
+            // Perpendicular terminal vernier ticks
+            line.move(to: CGPoint(x: leftX, y: y - 1.8))
+            line.addLine(to: CGPoint(x: leftX, y: y + 1.8))
+            line.move(to: CGPoint(x: rightX, y: y - 1.8))
+            line.addLine(to: CGPoint(x: rightX, y: y + 1.8))
+            ctx.stroke(line, with: .color(strokeColor), style: style)
+
+            if isExpanded && w >= 36 {
+                let mx = floor(w * 0.5) + 0.5
+                let d: CGFloat = 2.4
+                var diamond = Path()
+                diamond.move(to: CGPoint(x: mx, y: y - d))
+                diamond.addLine(to: CGPoint(x: mx + d, y: y))
+                diamond.addLine(to: CGPoint(x: mx, y: y + d))
+                diamond.addLine(to: CGPoint(x: mx - d, y: y))
+                diamond.closeSubpath()
+                ctx.fill(diamond, with: .color(centerFill))
+                ctx.stroke(diamond, with: .color(strokeColor), style: StrokeStyle(lineWidth: 0.85, lineJoin: .round))
+            }
+        }
+        .frame(minWidth: 8, maxWidth: .infinity, maxHeight: 14)
+        .accessibilityHidden(true)
+    }
+}
+
+private struct EmptyStageDatumView: View {
+    let scanError: String?
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Canvas { ctx, size in
+                let cx = size.width * 0.5
+                let cy = floor(size.height * 0.5) + 0.5
+                let baseColor = GalleryTheme.inkMuted(colorScheme)
+                let isDark = (colorScheme == .dark)
+                let innerAlpha: Double = isDark ? 0.34 : 0.44
+                let outerAlpha: Double = isDark ? 0.04 : 0.06
+                let gap: CGFloat = 22
+
+                // Left & right fading architectural horizon rules
+                let leftStart = CGPoint(x: 8, y: cy)
+                let leftEnd = CGPoint(x: cx - gap, y: cy)
+                var leftRule = Path()
+                leftRule.move(to: leftStart)
+                leftRule.addLine(to: leftEnd)
+                ctx.stroke(
+                    leftRule,
+                    with: .linearGradient(
+                        Gradient(colors: [baseColor.opacity(outerAlpha), baseColor.opacity(innerAlpha)]),
+                        startPoint: leftStart,
+                        endPoint: leftEnd
+                    ),
+                    lineWidth: 0.75
+                )
+
+                let rightStart = CGPoint(x: cx + gap, y: cy)
+                let rightEnd = CGPoint(x: size.width - 8, y: cy)
+                var rightRule = Path()
+                rightRule.move(to: rightStart)
+                rightRule.addLine(to: rightEnd)
+                ctx.stroke(
+                    rightRule,
+                    with: .linearGradient(
+                        Gradient(colors: [baseColor.opacity(innerAlpha), baseColor.opacity(outerAlpha)]),
+                        startPoint: rightStart,
+                        endPoint: rightEnd
+                    ),
+                    lineWidth: 0.75
+                )
+
+                // Vernier graduation ticks along both wings
+                let ticks: [(offset: CGFloat, halfLen: CGFloat, alpha: Double)] = [
+                    (36, 2.8, isDark ? 0.36 : 0.46),
+                    (64, 1.8, isDark ? 0.28 : 0.36),
+                    (92, 2.8, isDark ? 0.20 : 0.26),
+                    (120, 1.8, isDark ? 0.12 : 0.16),
+                ]
+                for tick in ticks {
+                    for sign in [-1.0, 1.0] as [CGFloat] {
+                        let x = floor(cx + sign * tick.offset) + 0.5
+                        var p = Path()
+                        p.move(to: CGPoint(x: x, y: cy - tick.halfLen))
+                        p.addLine(to: CGPoint(x: x, y: cy + tick.halfLen))
+                        ctx.stroke(
+                            p,
+                            with: .color(baseColor.opacity(tick.alpha)),
+                            style: StrokeStyle(lineWidth: 0.75, lineCap: .round)
+                        )
+                    }
+                }
+
+                // Segmented 4-arc optical reticle with 16-degree axial breathing gaps
+                let reticleTint = scanError != nil ? GalleryTheme.amber : baseColor
+                let r: CGFloat = 13.5
+                let arcSegments: [(Double, Double)] = [
+                    (10, 80), (100, 170), (190, 260), (280, 350),
+                ]
+                for (startDeg, endDeg) in arcSegments {
+                    var arc = Path()
+                    arc.addArc(
+                        center: CGPoint(x: cx, y: cy),
+                        radius: r,
+                        startAngle: .degrees(startDeg),
+                        endAngle: .degrees(endDeg),
+                        clockwise: false
+                    )
+                    ctx.stroke(
+                        arc,
+                        with: .color(reticleTint.opacity(scanError != nil ? 0.65 : (isDark ? 0.45 : 0.52))),
+                        style: StrokeStyle(lineWidth: 0.9, lineCap: .round)
+                    )
+                }
+
+                // Centered hollow origin ring
+                let originR: CGFloat = 2.6
+                let originRect = CGRect(x: cx - originR, y: cy - originR, width: originR * 2, height: originR * 2)
+                ctx.stroke(
+                    Path(ellipseIn: originRect),
+                    with: .color(reticleTint.opacity(scanError != nil ? 0.90 : (isDark ? 0.66 : 0.72))),
+                    lineWidth: 1.1
+                )
+            }
+            .frame(width: 300, height: 52)
+            .accessibilityHidden(true)
+
+            Text(scanError ?? "当前无运行任务")
+                .font(.system(size: 12, weight: .regular))
+                .tracking(0.3)
+                .foregroundStyle(scanError != nil ? GalleryTheme.amber : GalleryTheme.inkMuted(colorScheme))
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+// MARK: - Unboxed Architectural Track Row (Main Stage & History Modal)
+
+private struct ArchitecturalTrackRow: View {
     @ObservedObject var store: OddjobStore
     let item: AgentSessionItem
+    let inModal: Bool
     var hitRecorder: HitFrameRecorder?
 
     @State private var isHovering = false
     @Environment(\.colorScheme) private var colorScheme
 
-    private var isExpanded: Bool { store.expandedID == item.id }
+    private var isExpanded: Bool {
+        inModal ? (store.expandedHistoryID == item.id) : (store.expandedID == item.id)
+    }
+
     private var isLive: Bool {
         item.status == .running || item.status == .stalled || item.status == .notifying
     }
 
+    private var hitKey: String {
+        inModal ? "\(item.id)#historyRow" : "\(item.id)#row"
+    }
+
+    private var backdropColor: Color {
+        inModal ? GalleryTheme.surface(colorScheme) : GalleryTheme.canvasBase(colorScheme)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            primaryRow
+            primaryTrack
             if isExpanded {
-                detailDrawer
-                    .padding(.top, 12)
+                plumbLineDrawer
+                    .padding(.top, 2)
+                    .padding(.bottom, 8)
             }
-        }
-        .padding(.horizontal, 15)
-        .padding(.vertical, 12)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(DeskTheme.card(colorScheme, hovering: isHovering))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(DeskTheme.cardBorder(scheme: colorScheme, hovering: isHovering), lineWidth: 1)
-        )
-        .shadow(
-            color: Color.black.opacity(colorScheme == .dark ? 0.18 : (isHovering ? 0.045 : 0.02)),
-            radius: isHovering ? 8 : 5, x: 0, y: 2
-        )
-        .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.12)) { isHovering = hovering }
         }
     }
 
-    // Layer 1: Single dark anchor (Project) on left, grouped [dot + truncated gray session] behind it,
-    // and all-gray Shell + Model + subtle Effort + Duration on right.
-    private var primaryRow: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 10) {
+    private var primaryTrack: some View {
+        HStack(spacing: 9) {
+            OpticalReticle(item: item)
+
+            HStack(spacing: 7) {
                 Text(item.workspaceName)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(DeskTheme.ink(colorScheme))
+                    .font(.system(size: inModal ? 13 : 13.5, weight: .semibold))
+                    .foregroundStyle(GalleryTheme.ink(colorScheme))
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .layoutPriority(3)
 
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(DeskTheme.dotColor(for: item))
-                        .frame(width: 5, height: 5)
+                Text(sessionDisplay(for: item, maxChars: 18))
+                    .font(.system(size: 11.5, weight: .regular))
+                    .foregroundStyle(GalleryTheme.inkMuted(colorScheme))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .layoutPriority(1)
 
-                    Text(sessionDisplay(for: item, maxChars: 18))
-                        .font(.system(size: 12, weight: .regular))
-                        .foregroundStyle(.secondary.opacity(0.66))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-
-                    if let abnormal = historyAbnormalNote(for: item) {
-                        Text(abnormal)
-                            .font(.system(size: 11.5, weight: .regular))
-                            .foregroundStyle(
-                                item.status == .cancelled
-                                    ? Color.secondary.opacity(0.72)
-                                    : Color(red: 0.80, green: 0.34, blue: 0.32).opacity(0.84)
-                            )
-                            .fixedSize()
-                    }
+                if let abnormal = historyAbnormalNote(for: item) {
+                    Text(abnormal)
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundStyle(
+                            item.status == .cancelled
+                                ? GalleryTheme.inkMuted(colorScheme)
+                                : GalleryTheme.coral.opacity(0.84)
+                        )
+                        .fixedSize()
                 }
             }
             .layoutPriority(2)
 
-            Spacer(minLength: 12)
+            ArchitecturalLeaderLine(
+                emphasized: isHovering || isExpanded,
+                isExpanded: isExpanded,
+                centerFill: isHovering ? GalleryTheme.hoverBand(colorScheme) : backdropColor
+            )
+            .layoutPriority(0)
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Text(item.executor)
                     .font(.system(size: 12, weight: .regular))
-                    .foregroundStyle(.secondary.opacity(0.72))
+                    .foregroundStyle(GalleryTheme.inkSecondary(colorScheme))
                     .fixedSize()
 
                 if let model = cleanModelDisplay(for: item) {
+                    Text("·")
+                        .font(.system(size: 11))
+                        .foregroundStyle(GalleryTheme.inkMuted(colorScheme).opacity(0.55))
+                        .fixedSize()
                     Text(model)
-                        .font(.system(size: 12, weight: .regular))
-                        .foregroundStyle(.secondary.opacity(0.64))
+                        .font(.system(size: 11.5, weight: .regular))
+                        .foregroundStyle(GalleryTheme.inkMuted(colorScheme))
                         .lineLimit(1)
-                        .truncationMode(.tail)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
 
                 if let effort = cleanEffortDisplay(for: item) {
                     Text(effort)
-                        .font(.system(size: 10.5, weight: .regular))
-                        .foregroundStyle(.secondary.opacity(0.60))
-                        .padding(.horizontal, 6)
-                        .frame(height: 17)
-                        .background(Capsule().fill(Color.primary.opacity(0.045)))
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(GalleryTheme.inkMuted(colorScheme))
+                        .padding(.horizontal, 4.5)
+                        .frame(height: 15)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .strokeBorder(GalleryTheme.hairline(colorScheme), lineWidth: 0.75)
+                        )
                         .fixedSize()
                 }
 
                 Text(item.elapsedDisplay)
-                    .font(.system(size: 12, design: .monospaced).monospacedDigit())
-                    .foregroundStyle(.secondary.opacity(0.70))
-                    .frame(minWidth: 48, alignment: .trailing)
+                    .font(.system(size: 12, weight: .medium, design: .monospaced).monospacedDigit())
+                    .foregroundStyle(GalleryTheme.inkSecondary(colorScheme))
+                    .frame(minWidth: 44, alignment: .trailing)
                     .fixedSize()
-
-                LucideIcon(kind: isExpanded ? .chevronDown : .chevronRight, size: 12.5, lineWidth: 1.75)
-                    .foregroundStyle(.tertiary)
-                    .frame(width: 18, height: 20)
             }
+            .layoutPriority(2)
         }
-        .frame(minHeight: 22)
+        .padding(.horizontal, 10)
+        .frame(minHeight: 34)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(isHovering ? GalleryTheme.hoverBand(colorScheme) : Color.clear)
+        )
         .contentShape(Rectangle())
+        .onHover { over in
+            withAnimation(.easeOut(duration: 0.12)) { isHovering = over }
+        }
         .onTapGesture {
             withAnimation(.easeOut(duration: 0.16)) {
-                store.toggleExpanded(item)
+                if inModal {
+                    store.toggleHistoryExpanded(item)
+                } else {
+                    store.toggleExpanded(item)
+                }
             }
         }
         .accessibilityLabel(isExpanded ? "收起 \(item.workspaceName) 详情" : "展开 \(item.workspaceName) 详情")
-        .modifier(HitFrameModifier(key: "\(item.id)#row", recorder: hitRecorder))
+        .modifier(HitFrameModifier(key: hitKey, recorder: hitRecorder))
     }
 
-    // Layer 2: Boxless, smooth-flowing details — 3-column key facts, vertical commit timeline, quiet path footer.
+    // Continuous 0.85pt architectural plumb line descending directly beneath the OpticalReticle center
     @ViewBuilder
-    private var detailDrawer: some View {
+    private var plumbLineDrawer: some View {
         let detail = store.detail(for: item)
         let commits = Array((detail?.commits ?? []).prefix(5))
+        let stemColor = GalleryTheme.leaderLine(colorScheme, emphasized: false)
 
-        VStack(alignment: .leading, spacing: 14) {
-            Divider().overlay(DeskTheme.border(colorScheme))
-
+        VStack(alignment: .leading, spacing: 0) {
+            // Section 1: 3-column key facts with horizontal branch tick
             HStack(alignment: .top, spacing: 18) {
                 factColumn(
                     label: isLive ? "当前动态" : "执行结果",
@@ -535,36 +1022,43 @@ private struct SessionRowCard: View {
                 )
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .padding(.leading, 21)
+            .padding(.top, 8)
+            .padding(.bottom, 10)
+            .background(alignment: .leading) {
+                plumbSegment(stemColor: stemColor, tickY: 16, continuesBelow: !commits.isEmpty || !item.worktreePath.isEmpty)
+            }
 
+            // Section 2: Commit timeline threaded alongside the plumb stem
             if !commits.isEmpty {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(commits.enumerated()), id: \.offset) { idx, raw in
                         let parsed = splitCommitLine(raw)
                         let isFirst = idx == 0
                         let isLast = idx == commits.count - 1
-                        HStack(alignment: .center, spacing: 10) {
+                        HStack(alignment: .center, spacing: 8) {
                             ZStack {
                                 VStack(spacing: 0) {
                                     Rectangle()
-                                        .fill(isFirst ? Color.clear : DeskTheme.border(colorScheme))
-                                        .frame(width: 1)
+                                        .fill(isFirst ? Color.clear : GalleryTheme.hairline(colorScheme))
+                                        .frame(width: 0.85)
                                     Rectangle()
-                                        .fill(isLast ? Color.clear : DeskTheme.border(colorScheme))
-                                        .frame(width: 1)
+                                        .fill(isLast ? Color.clear : GalleryTheme.hairline(colorScheme))
+                                        .frame(width: 0.85)
                                 }
                                 Circle()
-                                    .fill(DeskTheme.card(colorScheme))
-                                    .frame(width: 7, height: 7)
+                                    .fill(backdropColor)
+                                    .frame(width: 5.5, height: 5.5)
                                     .overlay(
                                         Circle()
-                                            .strokeBorder(Color.secondary.opacity(0.42), lineWidth: 1.25)
+                                            .strokeBorder(GalleryTheme.inkMuted(colorScheme).opacity(0.68), lineWidth: 1.1)
                                     )
                             }
-                            .frame(width: 10, height: 24)
+                            .frame(width: 9, height: 22)
 
                             Text(parsed.subject)
-                                .font(.system(size: 12))
-                                .foregroundStyle(DeskTheme.ink(colorScheme).opacity(0.84))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(GalleryTheme.ink(colorScheme).opacity(0.84))
                                 .lineLimit(1)
                                 .truncationMode(.tail)
 
@@ -572,40 +1066,70 @@ private struct SessionRowCard: View {
 
                             if !parsed.sha.isEmpty {
                                 Text(parsed.sha)
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(.tertiary)
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(GalleryTheme.inkMuted(colorScheme))
                                     .fixedSize()
                             }
                         }
                     }
                 }
-                .padding(.leading, 1)
+                .padding(.leading, 21)
+                .padding(.vertical, 4)
+                .background(alignment: .leading) {
+                    plumbSegment(stemColor: stemColor, tickY: 15, continuesBelow: !item.worktreePath.isEmpty)
+                }
             }
 
+            // Section 3: Worktree path terminus (└─ corner turn)
             if !item.worktreePath.isEmpty {
                 HStack(spacing: 6) {
-                    LucideIcon(kind: .folder, size: 11.5, lineWidth: 1.6)
-                        .foregroundStyle(.tertiary)
+                    LucideIcon(kind: .folder, size: 11.5, lineWidth: 1.7)
+                        .foregroundStyle(GalleryTheme.inkMuted(colorScheme))
                     Text(item.worktreePath)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.secondary.opacity(0.65))
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(GalleryTheme.inkMuted(colorScheme))
                         .textSelection(.enabled)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
+                .padding(.leading, 21)
+                .frame(height: 24, alignment: .center)
+                .background(alignment: .leading) {
+                    plumbSegment(stemColor: stemColor, tickY: 12, continuesBelow: false)
+                }
             }
         }
+        .padding(.horizontal, 10)
         .onAppear { store.loadDetailIfNeeded(for: item) }
+    }
+
+    private func plumbSegment(stemColor: Color, tickY: CGFloat, continuesBelow: Bool) -> some View {
+        Canvas { ctx, size in
+            let x: CGFloat = 6.0
+            let ty = min(size.height - 1, tickY)
+            var p = Path()
+            p.move(to: CGPoint(x: x, y: 0))
+            p.addLine(to: CGPoint(x: x, y: continuesBelow ? size.height : ty))
+            p.move(to: CGPoint(x: x, y: ty))
+            p.addLine(to: CGPoint(x: size.width, y: ty))
+            ctx.stroke(
+                p,
+                with: .color(stemColor),
+                style: StrokeStyle(lineWidth: 0.85, lineCap: .round, lineJoin: .round)
+            )
+        }
+        .frame(width: 12)
+        .accessibilityHidden(true)
     }
 
     private func factColumn(label: String, value: String, monospaced: Bool) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(label)
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(.tertiary)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(GalleryTheme.inkMuted(colorScheme))
             Text(value)
                 .font(monospaced ? .system(size: 11.5, design: .monospaced) : .system(size: 12, weight: .medium))
-                .foregroundStyle(DeskTheme.ink(colorScheme).opacity(0.84))
+                .foregroundStyle(GalleryTheme.ink(colorScheme).opacity(0.86))
                 .lineLimit(1)
                 .truncationMode(.tail)
         }
@@ -659,293 +1183,610 @@ private struct SessionRowCard: View {
     }
 }
 
-// MARK: - Monitor Window
+// MARK: - Layer 2: Centered Pure-White History & Search Modal over Full-Window Frosted Glass
 
-struct AgentMonitorWindowView: View {
-    @ObservedObject var store: OddjobStore
-    var hitRecorder: HitFrameRecorder? = nil
+private struct FrostedHistoryModalBackdrop<ModalContent: View>: View {
+    let onDismiss: () -> Void
+    @ViewBuilder var modalContent: () -> ModalContent
 
+    @Environment(\.oddjobStaticSnapshot) private var staticSnapshot
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        VStack(spacing: 0) {
-            headerBar
-            contentArea
-        }
-        .coordinateSpace(name: "monitorWindow")
-        .frame(minWidth: 560, minHeight: 360)
-        .background(DeskTheme.canvas(colorScheme))
-        .onAppear { store.setWindowVisible(true) }
-        .onDisappear { store.setWindowVisible(false) }
-        .background {
+        ZStack {
             Group {
-                Button("") {
-                    withAnimation(.easeOut(duration: 0.15)) { store.tab = .history }
+                if staticSnapshot {
+                    // Offscreen cacheDisplay cannot sample live CABackdropLayer;
+                    // luminous frost over the SwiftUI-blurred main stage preserves true glass depth.
+                    Rectangle()
+                        .fill(
+                            colorScheme == .dark
+                                ? Color(red: 0.04, green: 0.05, blue: 0.08).opacity(0.60)
+                                : Color.white.opacity(0.66)
+                        )
+                } else {
+                    Rectangle()
+                        .fill(.ultraThinMaterial)
+                        .overlay(
+                            colorScheme == .dark
+                                ? Color.black.opacity(0.36)
+                                : Color.white.opacity(0.46)
+                        )
                 }
-                .keyboardShortcut("f", modifiers: .command)
-                Button("") {
-                    store.refreshNow()
-                }
-                .keyboardShortcut("r", modifiers: .command)
             }
-            .opacity(0)
-            .allowsHitTesting(false)
+            .ignoresSafeArea()
+            .contentShape(Rectangle())
+            .onTapGesture {
+                onDismiss()
+            }
+
+            modalContent()
+                .background(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .fill(GalleryTheme.surface(colorScheme))
+                        .shadow(color: GalleryTheme.modalShadow(colorScheme), radius: 36, x: 0, y: 16)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .strokeBorder(GalleryTheme.hairline(colorScheme), lineWidth: 1)
+                )
+                .transition(.scale(scale: 0.96).combined(with: .opacity))
         }
+        .transition(.opacity)
     }
+}
 
-    private var headerBar: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 3) {
-                tabButton(
-                    .active,
-                    title: "进行中",
-                    count: store.liveCount > 0 ? store.liveCount : nil,
-                    hitKey: "tab:active"
-                )
-                tabButton(
-                    .history,
-                    title: "历史",
-                    count: nil,
-                    hitKey: "tab:history"
-                )
-            }
-            .padding(3)
-            .background(Capsule().fill(Color.primary.opacity(0.05)))
-            .fixedSize()
+private struct HistoryModalView: View {
+    @ObservedObject var store: OddjobStore
+    var hitRecorder: HitFrameRecorder?
+    let onClose: () -> Void
 
-            Spacer(minLength: 8)
+    @Environment(\.colorScheme) private var colorScheme
+    @FocusState private var isSearchFocused: Bool
 
-            if store.tab == .history {
+    var body: some View {
+        VStack(spacing: 0) {
+            // Modal header
+            HStack(spacing: 10) {
                 HStack(spacing: 6) {
-                    LucideIcon(kind: .search, size: 12.5)
-                        .foregroundStyle(.tertiary)
+                    Text("历史")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(GalleryTheme.ink(colorScheme))
+
+                    if !store.historyItems.isEmpty {
+                        Text("\(store.historyItems.count)")
+                            .font(.system(size: 11, weight: .medium, design: .monospaced).monospacedDigit())
+                            .foregroundStyle(GalleryTheme.inkMuted(colorScheme))
+                    }
+                }
+
+                Spacer(minLength: 10)
+
+                HStack(spacing: 6) {
+                    LucideIcon(kind: .search, size: 12.5, lineWidth: 1.8)
+                        .foregroundStyle(GalleryTheme.inkMuted(colorScheme))
                     TextField("搜索项目、会话或模型", text: $store.query)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 12))
-                        .foregroundStyle(DeskTheme.ink(colorScheme))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(GalleryTheme.ink(colorScheme))
+                        .focused($isSearchFocused)
                     if !store.query.isEmpty {
                         Button {
                             store.query = ""
                         } label: {
-                            LucideIcon(kind: .x, size: 11.5, lineWidth: 1.8)
-                                .foregroundStyle(.secondary)
+                            LucideIcon(kind: .x, size: 11, lineWidth: 1.9)
+                                .foregroundStyle(GalleryTheme.inkSecondary(colorScheme))
                                 .frame(width: 18, height: 18)
-                                .contentShape(Rectangle())
+                                .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
                         .help("清空搜索")
                     }
                 }
                 .padding(.horizontal, 10)
-                .frame(width: 196, height: 28)
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(DeskTheme.card(colorScheme)))
-                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(DeskTheme.border(colorScheme), lineWidth: 1))
+                .frame(width: 218, height: 28)
+                .background(Capsule().fill(GalleryTheme.subtleFill(colorScheme)))
+                .overlay(Capsule().strokeBorder(GalleryTheme.hairline(colorScheme), lineWidth: 1))
                 .modifier(HitFrameModifier(key: "header:search", recorder: hitRecorder))
-            }
-        }
-        .padding(.horizontal, 18)
-        .padding(.top, 14)
-        .padding(.bottom, 6)
-    }
 
-    private func tabButton(_ tab: MonitorTab, title: String, count: Int?, hitKey: String) -> some View {
-        let selected = store.tab == tab
-        return Button {
-            withAnimation(.easeOut(duration: 0.14)) { store.tab = tab }
-        } label: {
-            HStack(spacing: 5) {
-                Text(title)
-                    .font(.system(size: 12, weight: selected ? .semibold : .medium))
-                    .foregroundStyle(selected ? DeskTheme.ink(colorScheme) : Color.secondary)
-                if let count {
-                    Text("\(count)")
-                        .font(.system(size: 11, weight: .medium).monospacedDigit())
-                        .foregroundStyle(selected ? DeskTheme.ink(colorScheme).opacity(0.65) : Color.secondary.opacity(0.75))
+                Button(action: onClose) {
+                    LucideIcon(kind: .x, size: 13.5, lineWidth: 1.85)
+                        .foregroundStyle(GalleryTheme.inkSecondary(colorScheme))
+                        .frame(width: 28, height: 28)
+                        .background(Circle().fill(GalleryTheme.subtleFill(colorScheme)))
+                        .overlay(Circle().strokeBorder(GalleryTheme.hairline(colorScheme), lineWidth: 0.85))
+                        .contentShape(Circle())
                 }
+                .buttonStyle(.plain)
+                .spatialTooltip("关闭  Esc", edge: .bottom, anchor: .trailing)
+                .modifier(HitFrameModifier(key: "modal:close", recorder: hitRecorder))
             }
-            .padding(.horizontal, 12)
-            .frame(height: 27)
-            .background(Capsule().fill(selected ? DeskTheme.card(colorScheme) : Color.clear))
-            .overlay(Capsule().strokeBorder(selected ? DeskTheme.border(colorScheme) : Color.clear, lineWidth: 1))
-            .shadow(color: selected ? Color.black.opacity(0.05) : .clear, radius: 2, y: 1)
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .modifier(HitFrameModifier(key: hitKey, recorder: hitRecorder))
-    }
+            .padding(.horizontal, 20)
+            .frame(height: 52)
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(GalleryTheme.hairline(colorScheme))
+                    .frame(height: 1)
+            }
 
-    @ViewBuilder
-    private var contentArea: some View {
-        let rows = store.tab == .active ? store.filteredLiveItems : store.filteredHistoryItems
-
-        if rows.isEmpty {
-            VStack(spacing: 10) {
-                ZStack {
-                    Circle()
-                        .fill(DeskTheme.card(colorScheme))
-                        .frame(width: 48, height: 48)
-                        .overlay(Circle().strokeBorder(DeskTheme.border(colorScheme), lineWidth: 1))
-                    LucideIcon(kind: store.scanError != nil ? .triangleAlert : .activity, size: 20, lineWidth: 1.6)
-                        .foregroundStyle(Color.secondary)
+            // History architectural tracks
+            let rows = store.filteredHistoryItems
+            if rows.isEmpty {
+                VStack(spacing: 8) {
+                    Text(store.query.isEmpty ? "暂无历史记录" : "无匹配记录")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(GalleryTheme.inkMuted(colorScheme))
                 }
-                Text(store.scanError ?? (store.tab == .active ? "当前没有运行中的任务" : "暂无历史记录"))
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .padding(.bottom, 24)
-        } else {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 9) {
-                    ForEach(rows) { item in
-                        SessionRowCard(store: store, item: item, hitRecorder: hitRecorder)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(rows) { item in
+                            ArchitecturalTrackRow(
+                                store: store,
+                                item: item,
+                                inModal: true,
+                                hitRecorder: hitRecorder
+                            )
+                        }
                     }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 14)
                 }
-                .padding(.horizontal, 18)
-                .padding(.top, 8)
-                .padding(.bottom, 18)
+            }
+        }
+        .frame(width: 624, height: 376)
+        .onAppear {
+            if !store.query.isEmpty {
+                isSearchFocused = true
             }
         }
     }
 }
 
-// MARK: - Menu Bar Dropdown
+// MARK: - Monitor Window (Pure Gallery Stage + Top-Right Whisper Pill + Frosted History Modal)
+
+struct AgentMonitorWindowView: View {
+    @ObservedObject var store: OddjobStore
+    var hitRecorder: HitFrameRecorder? = nil
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isHistoryButtonHovering = false
+
+    var body: some View {
+        ZStack {
+            // Layer 1: Pure Gallery-White Architectural Stage (blurs smoothly beneath centered modal)
+            ZStack {
+                GalleryTheme.canvasGradient(colorScheme)
+                    .ignoresSafeArea()
+
+                CanvasBackgroundView {
+                    if store.expandedID != nil {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            store.expandedID = nil
+                        }
+                    }
+                }
+                .ignoresSafeArea()
+
+                activeStageContent
+
+                // Peripheral chrome: single top-right whisper pill, hidden cleanly on ⌘\
+                if !store.isZenCleared {
+                    VStack {
+                        HStack {
+                            Spacer()
+                            topRightHistoryPill
+                                .padding(.top, 14)
+                                .padding(.trailing, 20)
+                        }
+                        Spacer()
+                    }
+                    .transition(.opacity)
+                } else {
+                    VStack {
+                        Spacer()
+                        HStack {
+                            Spacer()
+                            zenRestorePill
+                                .padding(.trailing, 20)
+                                .padding(.bottom, 16)
+                        }
+                    }
+                    .transition(.opacity)
+                }
+            }
+            .blur(radius: store.isHistoryPresented ? 7 : 0)
+            .animation(.easeOut(duration: 0.18), value: store.isHistoryPresented)
+
+            // Layer 2: Centered Pure-White History & Search Modal over Full-Window Frosted Glass
+            if store.isHistoryPresented {
+                FrostedHistoryModalBackdrop {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        store.closeHistory()
+                    }
+                } modalContent: {
+                    HistoryModalView(store: store, hitRecorder: hitRecorder) {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            store.closeHistory()
+                        }
+                    }
+                }
+                .zIndex(20)
+            }
+        }
+        .coordinateSpace(name: "monitorWindow")
+        .frame(minWidth: 600, minHeight: 380)
+        .onAppear { store.setWindowVisible(true) }
+        .onDisappear { store.setWindowVisible(false) }
+        .background {
+            Group {
+                Button("") {
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
+                        store.openHistory()
+                    }
+                }
+                .keyboardShortcut("f", modifiers: .command)
+
+                Button("") {
+                    store.refreshNow()
+                }
+                .keyboardShortcut("r", modifiers: .command)
+
+                Button("") {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        store.toggleZenClear()
+                    }
+                }
+                .keyboardShortcut("\\", modifiers: .command)
+
+                Button("") {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        store.handleEscape()
+                    }
+                }
+                .keyboardShortcut(.escape, modifiers: [])
+            }
+            .opacity(0)
+            .allowsHitTesting(false)
+        }
+    }
+
+    @ViewBuilder
+    private var activeStageContent: some View {
+        let rows = store.liveItems
+        if rows.isEmpty {
+            EmptyStageDatumView(scanError: store.scanError)
+        } else {
+            GeometryReader { geo in
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        ForEach(rows) { item in
+                            ArchitecturalTrackRow(
+                                store: store,
+                                item: item,
+                                inModal: false,
+                                hitRecorder: hitRecorder
+                            )
+                        }
+                    }
+                    .frame(maxWidth: 616, alignment: .leading)
+                    .padding(.horizontal, 44)
+                    .padding(.vertical, 52)
+                    .frame(
+                        maxWidth: .infinity,
+                        minHeight: max(1, geo.size.height),
+                        alignment: .center
+                    )
+                }
+            }
+        }
+    }
+
+    private var topRightHistoryPill: some View {
+        Button {
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
+                store.openHistory()
+            }
+        } label: {
+            LucideIcon(kind: .history, size: 14.5, lineWidth: 1.75)
+                .foregroundStyle(
+                    isHistoryButtonHovering
+                        ? GalleryTheme.ink(colorScheme)
+                        : GalleryTheme.inkSecondary(colorScheme)
+                )
+                .frame(width: 30, height: 30)
+                .background(
+                    Circle()
+                        .fill(isHistoryButtonHovering ? GalleryTheme.subtleFill(colorScheme) : GalleryTheme.pillFill(colorScheme))
+                        .shadow(color: GalleryTheme.pillShadow(colorScheme), radius: 12, x: 0, y: 4)
+                )
+                .overlay(
+                    Circle()
+                        .strokeBorder(GalleryTheme.hairline(colorScheme), lineWidth: 1)
+                )
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHistoryButtonHovering = $0 }
+        .spatialTooltip("历史记录  ⌘F", edge: .bottom, anchor: .trailing)
+        .accessibilityLabel("历史记录")
+        .modifier(HitFrameModifier(key: "nav:history", recorder: hitRecorder))
+    }
+
+    private var zenRestorePill: some View {
+        Button {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                store.toggleZenClear()
+            }
+        } label: {
+            HStack(spacing: 6) {
+                LucideIcon(kind: .eye, size: 13.5, lineWidth: 1.75)
+                    .foregroundStyle(GalleryTheme.inkSecondary(colorScheme))
+                Text("恢复")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(GalleryTheme.inkSecondary(colorScheme))
+                Text("⌘\\")
+                    .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                    .foregroundStyle(GalleryTheme.inkMuted(colorScheme))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(
+                Capsule()
+                    .fill(GalleryTheme.pillFill(colorScheme))
+                    .shadow(color: GalleryTheme.pillShadow(colorScheme), radius: 12, x: 0, y: 4)
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(GalleryTheme.hairline(colorScheme), lineWidth: 1)
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("恢复界面控件")
+        .modifier(HitFrameModifier(key: "zen:restore", recorder: hitRecorder))
+    }
+}
+
+// MARK: - Menu Bar Dropdown (Pure-White Minimalist Line-Art Popover)
 
 struct MenuBarDropdownView: View {
     @ObservedObject var store: OddjobStore
     @Environment(\.openWindow) private var openWindow
     @Environment(\.colorScheme) private var colorScheme
 
-    private func openMonitor(selecting itemID: AgentSessionItem.ID? = nil) {
-        if let itemID {
-            store.tab = .active
-            store.expandedID = itemID
+    private func openMonitor(selecting itemID: AgentSessionItem.ID? = nil, openHistory: Bool = false) {
+        if openHistory {
+            store.openHistory()
+        } else {
+            store.closeHistory()
+            if let itemID {
+                store.expandedID = itemID
+            }
         }
         NSApp.activate(ignoringOtherApps: true)
         openWindow(id: "main")
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 10) {
             let live = store.liveItems
             if live.isEmpty {
-                Text(store.scanError ?? "当前没有运行中的任务")
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 12)
-            } else {
-                ForEach(live.prefix(6)) { item in
-                    dropdownRow(for: item)
-                }
-                if live.count > 6 {
-                    Button { openMonitor() } label: {
-                        Text("另有 \(live.count - 6) 项…")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .contentShape(Rectangle())
+                VStack(spacing: 8) {
+                    Canvas { ctx, size in
+                        let cx = size.width * 0.5
+                        let cy = floor(size.height * 0.5) + 0.5
+                        let tint = GalleryTheme.inkMuted(colorScheme)
+                        var p = Path()
+                        p.move(to: CGPoint(x: 16, y: cy))
+                        p.addLine(to: CGPoint(x: cx - 8, y: cy))
+                        p.move(to: CGPoint(x: cx + 8, y: cy))
+                        p.addLine(to: CGPoint(x: size.width - 16, y: cy))
+                        ctx.stroke(p, with: .color(tint.opacity(0.32)), lineWidth: 0.75)
+                        let r: CGFloat = 2.5
+                        ctx.stroke(
+                            Path(ellipseIn: CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2)),
+                            with: .color(tint.opacity(0.62)),
+                            lineWidth: 1.0
+                        )
                     }
-                    .buttonStyle(.plain)
+                    .frame(height: 14)
+
+                    Text(store.scanError ?? "当前无运行任务")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(GalleryTheme.inkMuted(colorScheme))
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(live.prefix(6)) { item in
+                        MenuBarTrackRow(item: item) {
+                            openMonitor(selecting: item.id)
+                        }
+                    }
+                    if live.count > 6 {
+                        Button { openMonitor() } label: {
+                            Text("另有 \(live.count - 6) 项…")
+                                .font(.system(size: 11))
+                                .foregroundStyle(GalleryTheme.inkMuted(colorScheme))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
             }
 
-            Divider()
-                .overlay(DeskTheme.border(colorScheme))
-                .padding(.vertical, 2)
+            Rectangle()
+                .fill(GalleryTheme.hairline(colorScheme))
+                .frame(height: 1)
 
-            HStack(spacing: 12) {
+            HStack(spacing: 8) {
                 Button { openMonitor() } label: {
-                    Text("打开窗口")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(DeskTheme.ink(colorScheme).opacity(0.84))
-                        .padding(.horizontal, 6)
-                        .frame(minHeight: 24)
-                        .contentShape(Rectangle())
+                    HStack(spacing: 6) {
+                        LucideIcon(kind: .appWindowMac, size: 13.5, lineWidth: 1.75)
+                            .foregroundStyle(GalleryTheme.inkSecondary(colorScheme))
+                        Text("观察窗")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(GalleryTheme.ink(colorScheme))
+                    }
+                    .padding(.horizontal, 11)
+                    .frame(height: 26)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(GalleryTheme.subtleFill(colorScheme))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(GalleryTheme.hairline(colorScheme), lineWidth: 1)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 .buttonStyle(.plain)
 
                 Spacer()
 
-                Button { NSApp.terminate(nil) } label: {
-                    Text("退出")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                        .frame(minHeight: 24)
-                        .contentShape(Rectangle())
+                menuBarIconButton(
+                    icon: .history,
+                    tint: GalleryTheme.inkSecondary(colorScheme),
+                    tooltip: "历史记录  ⌘F"
+                ) {
+                    openMonitor(openHistory: true)
                 }
-                .buttonStyle(.plain)
+
+                menuBarIconButton(
+                    icon: .power,
+                    tint: GalleryTheme.inkMuted(colorScheme),
+                    hoverTint: GalleryTheme.coral,
+                    tooltip: "退出 Oddjob",
+                    anchor: .trailing
+                ) {
+                    NSApp.terminate(nil)
+                }
             }
-            .padding(.horizontal, 2)
         }
-        .padding(10)
-        .frame(width: 388)
-        .background(DeskTheme.canvas(colorScheme))
+        .padding(14)
+        .frame(width: 396)
+        .background(GalleryTheme.surface(colorScheme))
         .onAppear { store.setMenuVisible(true) }
         .onDisappear { store.setMenuVisible(false) }
     }
 
-    private func dropdownRow(for item: AgentSessionItem) -> some View {
-        Button { openMonitor(selecting: item.id) } label: {
+    private func menuBarIconButton(
+        icon: LucideGlyphKind,
+        tint: Color,
+        hoverTint: Color? = nil,
+        tooltip: String,
+        anchor: HorizontalAlignment = .center,
+        action: @escaping () -> Void
+    ) -> some View {
+        MenuBarCircleIconButton(
+            icon: icon,
+            tint: tint,
+            hoverTint: hoverTint ?? GalleryTheme.ink(colorScheme),
+            tooltip: tooltip,
+            anchor: anchor,
+            action: action
+        )
+    }
+}
+
+private struct MenuBarCircleIconButton: View {
+    let icon: LucideGlyphKind
+    let tint: Color
+    let hoverTint: Color
+    let tooltip: String
+    let anchor: HorizontalAlignment
+    let action: () -> Void
+
+    @State private var isHovering = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        Button(action: action) {
+            LucideIcon(kind: icon, size: 13.5, lineWidth: 1.75)
+                .foregroundStyle(isHovering ? hoverTint : tint)
+                .frame(width: 26, height: 26)
+                .background(Circle().fill(GalleryTheme.subtleFill(colorScheme)))
+                .overlay(Circle().strokeBorder(GalleryTheme.hairline(colorScheme), lineWidth: 0.9))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
+        .spatialTooltip(tooltip, edge: .top, anchor: anchor)
+    }
+}
+
+private struct MenuBarTrackRow: View {
+    let item: AgentSessionItem
+    let action: () -> Void
+
+    @State private var isHovering = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        Button(action: action) {
             HStack(spacing: 7) {
+                OpticalReticle(item: item)
+
                 Text(item.workspaceName)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(DeskTheme.ink(colorScheme))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(GalleryTheme.ink(colorScheme))
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .layoutPriority(3)
 
-                HStack(spacing: 4.5) {
-                    Circle()
-                        .fill(DeskTheme.dotColor(for: item))
-                        .frame(width: 4.5, height: 4.5)
+                Text(sessionDisplay(for: item, maxChars: 11))
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundStyle(GalleryTheme.inkMuted(colorScheme))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .layoutPriority(1)
 
-                    Text(sessionDisplay(for: item, maxChars: 13))
-                        .font(.system(size: 11.5, weight: .regular))
-                        .foregroundStyle(.secondary.opacity(0.64))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                ArchitecturalLeaderLine(
+                    emphasized: isHovering,
+                    isExpanded: false,
+                    centerFill: isHovering ? GalleryTheme.hoverBand(colorScheme) : GalleryTheme.surface(colorScheme)
+                )
+                .layoutPriority(0)
+
+                HStack(spacing: 5) {
+                    Text(item.executor)
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundStyle(GalleryTheme.inkSecondary(colorScheme))
+                        .fixedSize()
+
+                    if let model = cleanModelDisplay(for: item) {
+                        Text(model)
+                            .font(.system(size: 11))
+                            .foregroundStyle(GalleryTheme.inkMuted(colorScheme))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+
+                    Text(item.elapsedDisplay)
+                        .font(.system(size: 11, weight: .medium, design: .monospaced).monospacedDigit())
+                        .foregroundStyle(GalleryTheme.inkSecondary(colorScheme))
+                        .fixedSize()
                 }
-                .padding(.leading, 2)
-
-                Spacer(minLength: 10)
-
-                Text(item.executor)
-                    .font(.system(size: 11.5, weight: .regular))
-                    .foregroundStyle(.secondary.opacity(0.72))
-                    .fixedSize()
-
-                if let model = cleanModelDisplay(for: item) {
-                    Text(model)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary.opacity(0.64))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .layoutPriority(1)
-                }
-
-                Text(item.elapsedDisplay)
-                    .font(.system(size: 11.5, design: .monospaced).monospacedDigit())
-                    .foregroundStyle(.secondary.opacity(0.70))
-                    .fixedSize()
+                .layoutPriority(2)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 7)
             .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(DeskTheme.card(colorScheme))
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isHovering ? GalleryTheme.hoverBand(colorScheme) : Color.clear)
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(DeskTheme.border(colorScheme), lineWidth: 1)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(.plain)
+        .onHover { over in
+            withAnimation(.easeOut(duration: 0.12)) { isHovering = over }
+        }
     }
 }
 
@@ -973,7 +1814,7 @@ enum ScreenshotHarness {
 
         checkLucideGlyphs()
 
-        let size = CGSize(width: 680, height: 460)
+        let size = CGSize(width: 720, height: 480)
         for spec in makeMonitorSpecs() {
             renderWindow(
                 view: spec.view,
@@ -985,8 +1826,10 @@ enum ScreenshotHarness {
 
         let dropdownStore = OddjobStore(demoItems: demoItems(now: Date().timeIntervalSince1970))
         renderFittingWidthWindow(
-            view: MenuBarDropdownView(store: dropdownStore).environment(\.colorScheme, .light),
-            width: 388,
+            view: MenuBarDropdownView(store: dropdownStore)
+                .environment(\.colorScheme, .light)
+                .environment(\.oddjobStaticSnapshot, true),
+            width: 396,
             dark: false,
             to: outDir.appendingPathComponent("menubar-dropdown-light.png")
         )
@@ -1049,28 +1892,33 @@ enum ScreenshotHarness {
         expandedStore.expandedID = "demo-1"
 
         let historyStore = OddjobStore(demoItems: items)
-        historyStore.tab = .history
+        historyStore.isHistoryPresented = true
 
         return [
             ("monitor-active-light.png", AnyView(
                 AgentMonitorWindowView(store: OddjobStore(demoItems: items))
                     .environment(\.colorScheme, .light)
+                    .environment(\.oddjobStaticSnapshot, true)
             ), false),
             ("monitor-expanded-light.png", AnyView(
                 AgentMonitorWindowView(store: expandedStore)
                     .environment(\.colorScheme, .light)
+                    .environment(\.oddjobStaticSnapshot, true)
             ), false),
             ("monitor-history-light.png", AnyView(
                 AgentMonitorWindowView(store: historyStore)
                     .environment(\.colorScheme, .light)
+                    .environment(\.oddjobStaticSnapshot, true)
             ), false),
             ("monitor-active-dark.png", AnyView(
                 AgentMonitorWindowView(store: OddjobStore(demoItems: items))
                     .environment(\.colorScheme, .dark)
+                    .environment(\.oddjobStaticSnapshot, true)
             ), true),
             ("monitor-empty-light.png", AnyView(
                 AgentMonitorWindowView(store: OddjobStore(demoItems: []))
                     .environment(\.colorScheme, .light)
+                    .environment(\.oddjobStaticSnapshot, true)
             ), false),
         ]
     }
@@ -1083,7 +1931,7 @@ enum ScreenshotHarness {
                 pipeline: "photon-canvas",
                 runner: "codex",
                 model: "gpt-5.4",
-                worktreePath: "/Users/alex/workspace/photon-canvas-worktrees/canvas-layer-cache",
+                worktreePath: "~/workspace/photon-canvas-worktrees/canvas-layer-cache",
                 worktreeName: "canvas-layer-cache",
                 branch: "exp/canvas-layer-cache",
                 pid: 48210,
@@ -1113,7 +1961,7 @@ enum ScreenshotHarness {
                 pipeline: "query-engine",
                 runner: "claude",
                 model: "claude-opus-4-7",
-                worktreePath: "/Users/alex/workspace/query-engine-worktrees/index-compaction",
+                worktreePath: "~/workspace/query-engine-worktrees/index-compaction",
                 worktreeName: "index-compaction",
                 branch: "exp/index-compaction",
                 pid: 49102,
@@ -1143,7 +1991,7 @@ enum ScreenshotHarness {
                 pipeline: "oddjob",
                 runner: "dsh",
                 model: nil,
-                worktreePath: "/Users/alex/workspace/oddjob-worktrees/menubar-layout",
+                worktreePath: "~/workspace/oddjob-worktrees/menubar-layout",
                 worktreeName: "menubar-layout",
                 branch: "exp/menubar-layout",
                 pid: 51904,
@@ -1172,7 +2020,7 @@ enum ScreenshotHarness {
                 pipeline: "billing-api",
                 runner: "opencode",
                 model: "anthropic/claude-sonnet-4",
-                worktreePath: "/Users/alex/workspace/billing-api-worktrees/webhook-idempotency",
+                worktreePath: "~/workspace/billing-api-worktrees/webhook-idempotency",
                 worktreeName: "webhook-idempotency",
                 branch: "exp/webhook-idempotency",
                 pid: nil,
@@ -1203,7 +2051,7 @@ enum ScreenshotHarness {
                 pipeline: "docs-portal",
                 runner: "mcode",
                 model: "MiniMax-M1",
-                worktreePath: "/Users/alex/workspace/docs-portal-worktrees/search-indexer",
+                worktreePath: "~/workspace/docs-portal-worktrees/search-indexer",
                 worktreeName: "search-indexer",
                 branch: "exp/search-indexer",
                 pid: nil,
@@ -1234,7 +2082,7 @@ enum ScreenshotHarness {
                 pipeline: "media-pipeline",
                 runner: "codex",
                 model: "gpt-5.4",
-                worktreePath: "/Users/alex/workspace/media-pipeline-worktrees/codec-fuzz-suite",
+                worktreePath: "~/workspace/media-pipeline-worktrees/codec-fuzz-suite",
                 worktreeName: "codec-fuzz-suite",
                 branch: "exp/codec-fuzz-suite",
                 pid: nil,
@@ -1319,12 +2167,13 @@ enum ScreenshotHarness {
         let items = demoItems(now: Date().timeIntervalSince1970)
         let store = OddjobStore(demoItems: items)
         let view = AgentMonitorWindowView(store: store, hitRecorder: recorder)
-            .frame(width: 680, height: 460)
+            .frame(width: 720, height: 480)
             .environment(\.colorScheme, .light)
+            .environment(\.oddjobStaticSnapshot, true)
         let hosting = NSHostingView(rootView: view)
-        hosting.frame = CGRect(x: 0, y: 0, width: 680, height: 460)
+        hosting.frame = CGRect(x: 0, y: 0, width: 720, height: 480)
         let window = NSWindow(
-            contentRect: CGRect(x: 0, y: 0, width: 680, height: 460),
+            contentRect: CGRect(x: 0, y: 0, width: 720, height: 480),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -1351,39 +2200,36 @@ enum ScreenshotHarness {
             fail("Idle store with only finished jobs must have nil menuBarBadgeText, got \(String(describing: idleStore.menuBarBadgeText))")
         }
 
-        guard store.tab == .active, recorder.frames["header:search"] == nil else {
-            fail("Active tab must not render any search control or header:search hit frame")
+        guard !store.isHistoryPresented, recorder.frames["header:search"] == nil else {
+            fail("Active stage must not render any search control or header:search hit frame")
         }
 
-        let frames = recorder.frames
-        let requiredKeys = ["tab:active", "tab:history", "demo-1#row", "demo-2#row", "demo-3#row"]
-        for key in requiredKeys {
-            guard let frame = frames[key] else {
+        let activeKeys = ["nav:history", "demo-1#row", "demo-2#row", "demo-3#row"]
+        for key in activeKeys {
+            guard let frame = recorder.frames[key] else {
                 fail("Missing hit frame for \(key)")
             }
-            let minWidth: CGFloat = key.hasPrefix("tab:") ? 44 : 580
-            let minHeight: CGFloat = key.hasPrefix("tab:") ? 24 : 20
+            let minWidth: CGFloat = key == "nav:history" ? 28 : 540
+            let minHeight: CGFloat = key == "nav:history" ? 28 : 28
             guard frame.width >= minWidth, frame.height >= minHeight else {
                 fail("Hit region too small for \(key): \(frame)")
             }
         }
 
-        let forbidden = frames.keys.filter { $0.contains("#action:") || $0.contains("#drawer:") }
+        let forbidden = recorder.frames.keys.filter { $0.contains("#action:") || $0.contains("#drawer:") }
         guard forbidden.isEmpty else {
             fail("Read-only UI must not render manual action buttons: \(forbidden)")
         }
 
-        for i in 0..<requiredKeys.count {
-            for j in (i + 1)..<requiredKeys.count {
-                let k1 = requiredKeys[i], k2 = requiredKeys[j]
-                if let f1 = frames[k1], let f2 = frames[k2], overlaps(f1, f2) {
-                    fail("Hit regions overlap: \(k1) (\(f1)) vs \(k2) (\(f2))")
-                }
-            }
-        }
+        assertNoPairwiseOverlap(keys: activeKeys, frames: recorder.frames)
 
-        let beforeRow2 = frames["demo-2#row"]!
+        // Expand top-most live row (sorted descending by sortTimestamp -> demo-3 is top, demo-2 is middle, demo-1 is bottom)
         let firstLive = store.liveItems[0]
+        let secondLive = store.liveItems[1]
+        let beforeSecond = recorder.frames["\(secondLive.id)#row"]!
+        let beforeFirst = recorder.frames["\(firstLive.id)#row"]!
+        let beforeGap = beforeSecond.minY - beforeFirst.minY
+
         store.toggleExpanded(firstLive)
         guard store.expandedID == firstLive.id else { fail("Expand toggle did not expand row") }
         window.layoutIfNeeded()
@@ -1394,33 +2240,61 @@ enum ScreenshotHarness {
         guard forbiddenAfter.isEmpty else {
             fail("Expanded read-only drawer must not render action buttons: \(forbiddenAfter)")
         }
-        guard let afterRow1 = recorder.frames["demo-1#row"],
-              let afterRow2 = recorder.frames["demo-2#row"] else {
-            fail("Missing row frames after expanding demo-1")
+        guard let afterFirst = recorder.frames["\(firstLive.id)#row"],
+              let afterSecond = recorder.frames["\(secondLive.id)#row"] else {
+            fail("Missing row frames after expanding \(firstLive.id)")
         }
-        guard afterRow2.minY > beforeRow2.minY + 30, !overlaps(afterRow1, afterRow2) else {
-            fail("Row 2 did not shift cleanly below expanded Row 1: before=\(beforeRow2) after=\(afterRow2)")
+        let afterGap = afterSecond.minY - afterFirst.minY
+        guard afterGap > beforeGap + 30, !overlaps(afterFirst, afterSecond) else {
+            fail("Next row did not shift cleanly below expanded row: beforeGap=\(beforeGap) afterGap=\(afterGap)")
         }
 
         store.toggleExpanded(firstLive)
         guard store.expandedID == nil else { fail("Expand toggle did not collapse row") }
 
-        store.tab = .history
+        // Open centered History & Search modal
+        store.openHistory()
+        window.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+
+        let modalKeys = ["header:search", "modal:close", "demo-4#historyRow", "demo-5#historyRow", "demo-6#historyRow"]
+        for key in modalKeys {
+            guard let frame = recorder.frames[key] else {
+                fail("History modal missing hit frame for \(key)")
+            }
+            let minWidth: CGFloat = key == "modal:close" ? 26 : (key == "header:search" ? 180 : 520)
+            let minHeight: CGFloat = key == "modal:close" ? 26 : (key == "header:search" ? 26 : 28)
+            guard frame.width >= minWidth, frame.height >= minHeight else {
+                fail("History modal hit region too small for \(key): \(frame)")
+            }
+        }
+        assertNoPairwiseOverlap(keys: modalKeys, frames: recorder.frames)
+
+        // Close modal and verify Zen Clear (⌘\)
+        store.closeHistory()
+        store.toggleZenClear()
         window.layoutIfNeeded()
         hosting.layoutSubtreeIfNeeded()
         RunLoop.current.run(until: Date().addingTimeInterval(0.25))
 
-        guard let searchFrame = recorder.frames["header:search"] else {
-            fail("History tab must render header:search")
+        guard let restoreFrame = recorder.frames["zen:restore"] else {
+            fail("Zen mode must render zen:restore hit frame")
         }
-        guard searchFrame.width >= 180, searchFrame.height >= 26 else {
-            fail("History search hit region too small: \(searchFrame)")
+        guard restoreFrame.width >= 56, restoreFrame.height >= 24 else {
+            fail("Zen restore hit region too small: \(restoreFrame)")
         }
-        if let activeFrame = recorder.frames["tab:active"], overlaps(searchFrame, activeFrame) {
-            fail("History search overlaps tab:active")
-        }
-        if let historyFrame = recorder.frames["tab:history"], overlaps(searchFrame, historyFrame) {
-            fail("History search overlaps tab:history")
+        assertNoPairwiseOverlap(keys: ["zen:restore", "demo-1#row", "demo-2#row", "demo-3#row"], frames: recorder.frames)
+    }
+
+    private static func assertNoPairwiseOverlap(keys: [String], frames: [String: CGRect]) {
+        for i in 0..<keys.count {
+            for j in (i + 1)..<keys.count {
+                let k1 = keys[i], k2 = keys[j]
+                if let f1 = frames[k1], let f2 = frames[k2], overlaps(f1, f2) {
+                    fail("Hit regions overlap: \(k1) (\(f1)) vs \(k2) (\(f2))")
+                }
+            }
         }
     }
 
@@ -1439,7 +2313,7 @@ private final class OddjobDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard suppressInitialWindow else { return }
-        for window in NSApp.windows where window.title == "Oddjob" {
+        for window in NSApp.windows where window.identifier?.rawValue == "main" || window.title == "Oddjob" || window.title == "Agent 监视器" {
             window.orderOut(nil)
         }
     }
@@ -1519,14 +2393,15 @@ struct OddjobApp: App {
                     if delegate.suppressInitialWindow {
                         delegate.suppressInitialWindow = false
                         DispatchQueue.main.async {
-                            for window in NSApp.windows where window.title == "Oddjob" {
+                            for window in NSApp.windows where window.identifier?.rawValue == "main" || window.title == "Oddjob" || window.title == "Agent 监视器" {
                                 window.orderOut(nil)
                             }
                         }
                     }
                 }
         }
-        .defaultSize(width: 680, height: 460)
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 720, height: 480)
         .windowResizability(.automatic)
 
         MenuBarExtra {

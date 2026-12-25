@@ -166,7 +166,7 @@ if [ -n "$PACKAGE_OUT" ]; then
 fi
 
 if [ "$INSTALL" -eq 1 ]; then
-    if [ ! -L "$LINK" ]; then ln -s "$CLI" "$LINK"; fi
+    ln -sfn "$CLI" "$LINK"
     "$LINK" --help >/dev/null
     /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET"
     mdimport -i "$TARGET"
@@ -190,5 +190,8 @@ if [ "$INSTALL" -eq 1 ]; then
             /usr/bin/open -g "$TARGET" --args --background
         fi
     fi
+else
+    : > "$DIR/.metadata_never_index"
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$TARGET" >/dev/null 2>&1 || true
 fi
 echo "Built: $TARGET"

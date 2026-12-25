@@ -1522,7 +1522,7 @@ public final class OddjobCollector: @unchecked Sendable {
     }
 
     private static func gitOutput(cwd: String, args: [String]) -> String? {
-        let res = runCommand(executable: "/usr/bin/git", args: ["-C", cwd] + args, cwd: nil, timeout: 2)
+        let res = runCommand(executable: AgentJob.gitExecutable, args: ["-C", cwd] + args, cwd: nil, timeout: 2)
         guard res.exitCode == 0 else { return nil }
         let trimmed = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed

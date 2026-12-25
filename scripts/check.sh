@@ -54,6 +54,7 @@ fi
 SHOT_DIR=$(mktemp -d "${TMPDIR:-/tmp}/oddjob-shots.XXXXXX")
 trap 'rm -rf "$SHOT_DIR"' EXIT
 "$DEV/Contents/MacOS/OddjobDev" --render-screenshots "$SHOT_DIR"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$DEV" >/dev/null 2>&1 || true
 python3 - "$SHOT_DIR" <<'PY'
 import pathlib, struct, sys
 root = pathlib.Path(sys.argv[1])

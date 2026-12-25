@@ -106,7 +106,7 @@ package enum AgentDispatch {
 
     private static func git(_ path: String, _ args: String...) throws -> String {
         let res = OddjobCollector.runCommand(
-            executable: "/usr/bin/git", args: ["-C", path] + args, cwd: nil, timeout: 12
+            executable: AgentJob.gitExecutable, args: ["-C", path] + args, cwd: nil, timeout: 12
         )
         guard res.exitCode == 0 else {
             throw WatchError("git \(args.first ?? "") failed in \(path) (\(res.exitCode)): \(res.stderr)")

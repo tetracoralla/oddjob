@@ -57,6 +57,13 @@ package struct AgentJob: Sendable {
         return path
     }
 
+    static var gitExecutable: String {
+        for candidate in ["/opt/homebrew/bin/git", "/usr/local/bin/git"] {
+            if FileManager.default.isExecutableFile(atPath: candidate) { return candidate }
+        }
+        return findExecutable("git") ?? "/usr/bin/git"
+    }
+
     static var callbackEnvironment: [String: String] {
         [
             "HOME": home.path, "PATH": "\(home.path)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
