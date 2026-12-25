@@ -13,6 +13,7 @@
   "files": [
     "lib/dsh-plugin.mjs",
     "cordis.patch.yml",
+    "screenshots.json",
     "skills",
     "Resources/AppIcon.svg",
     "LICENSE",

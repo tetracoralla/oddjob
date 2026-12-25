@@ -19,6 +19,7 @@ python3 "$HERE/Tests/dispatch_checks.py" "$DEV/Contents/Helpers/oddjob"
 for manifest in \
     "$HERE/plugin.json" \
     "$HERE/package.json" \
+    "$HERE/screenshots.json" \
     "$HERE/.claude-plugin/plugin.json" \
     "$HERE/.claude-plugin/marketplace.json" \
     "$HERE/.codex-plugin/plugin.json" \
@@ -26,6 +27,15 @@ for manifest in \
 do
     python3 -m json.tool "$manifest" >/dev/null
 done
+python3 - "$HERE" <<'PY'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+shots = json.loads((root / "screenshots.json").read_text())
+assert isinstance(shots, list) and 1 <= len(shots) <= 8, shots
+for rel in shots:
+    assert isinstance(rel, str) and not rel.startswith("/") and ".." not in pathlib.PurePosixPath(rel).parts, rel
+    assert (root / rel).is_file(), rel
+PY
 if command -v node >/dev/null 2>&1; then
     node --input-type=module -e '
       import { name, inject, apply } from "'"$HERE"'/lib/dsh-plugin.mjs";
