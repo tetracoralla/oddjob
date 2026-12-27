@@ -44,9 +44,11 @@ TARGET="$DIR/$NAME.app"
 
 if [ "$INSTALL" -eq 1 ]; then
     CLI="$TARGET/Contents/Helpers/oddjob"
-    if { [ -e "$LINK" ] || [ -L "$LINK" ]; } && [ "$(readlink "$LINK")" != "$CLI" ]; then
-        echo "Refusing to replace unrelated CLI at $LINK" >&2
-        exit 1
+    if { [ -e "$LINK" ] || [ -L "$LINK" ]; } && [ "$(readlink "$LINK" 2>/dev/null || true)" != "$CLI" ]; then
+        if ! { [ -f "$LINK" ] && [ ! -L "$LINK" ] && "$LINK" --help 2>/dev/null | grep -q "^oddjob launch --job-id "; }; then
+            echo "Refusing to replace unrelated CLI at $LINK" >&2
+            exit 1
+        fi
     fi
     mkdir -p "$(dirname "$LINK")"
 fi
@@ -94,8 +96,8 @@ cat >"$APP/Contents/Info.plist" <<EOF
     <key>CFBundleDisplayName</key><string>$NAME</string>
     <key>CFBundleIconFile</key><string>AppIcon.icns</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.7.1</string>
-    <key>CFBundleVersion</key><string>14</string>
+    <key>CFBundleShortVersionString</key><string>0.8.0</string>
+    <key>CFBundleVersion</key><string>15</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSPrincipalClass</key><string>NSApplication</string>
@@ -189,6 +191,9 @@ if [ "$INSTALL" -eq 1 ]; then
         else
             /usr/bin/open -g "$TARGET" --args --background
         fi
+    fi
+    if launchctl print "gui/$(id -u)/dev.openadam.oddjob.worker" >/dev/null 2>&1; then
+        launchctl kickstart -k "gui/$(id -u)/dev.openadam.oddjob.worker" >/dev/null 2>&1 || true
     fi
 else
     : > "$DIR/.metadata_never_index"
