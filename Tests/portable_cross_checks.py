@@ -700,7 +700,8 @@ def test_7_service_install_and_win_helpers(tmp: Path):
     assert win["winStateRoot"] == "C:\\Users\\alice\\AppData\\Local\\Oddjob"
     assert win["winSvc"]["kind"] == "schtasks"
     assert "/TN" in win["winSvc"]["installArgs"] and "OddjobWorker" in win["winSvc"]["installArgs"]
-    assert any("--state-root" in a and "Oddjob" in a for a in win["winSvc"]["installArgs"]), win["winSvc"]
+    assert any("wscript.exe" in a and "run-worker.vbs" in a for a in win["winSvc"]["installArgs"]), win["winSvc"]
+    assert "--state-root" in win["winSvc"]["vbsContent"] and "--log-file" in win["winSvc"]["vbsContent"], win["winSvc"]
     print("  OK")
 
 
@@ -851,6 +852,107 @@ console.log('AUDIT_UNIT_OK');
     print("  OK")
 
 
+def test_9_windows_real_machine_adaptations(tmp: Path, repo_dir: Path, procs):
+    print("[9/9] Windows real-machine adaptations (npm .cmd unwrap, Git Bash verify, autocrlf=false, WSL IPv4 ordering, defaults)...")
+    script = f"""
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import * as oj from {json.dumps(PORTABLE.as_uri())};
+
+const winFiles = new Map([
+  ['C:\\\\Users\\\\alice\\\\AppData\\\\Roaming\\\\npm\\\\codex.cmd',
+   '@ECHO off\\r\\n"%_prog%"  "%dp0%\\\\node_modules\\\\@openai\\\\codex\\\\bin\\\\codex.js" %*\\r\\n'],
+  ['C:\\\\Users\\\\alice\\\\AppData\\\\Roaming\\\\npm\\\\node_modules\\\\@openai\\\\codex\\\\bin\\\\codex.js', '// codex'],
+  ['C:\\\\Program Files\\\\nodejs\\\\node.exe', 'MZ'],
+  ['C:\\\\Program Files\\\\Git\\\\cmd\\\\git.exe', 'MZ'],
+  ['C:\\\\Program Files\\\\Git\\\\bin\\\\bash.exe', 'MZ'],
+]);
+const winEnv = {{
+  PATH: 'C:\\\\Program Files\\\\nodejs;C:\\\\Windows\\\\System32',
+  PATHEXT: '.COM;.EXE;.BAT;.CMD',
+  ProgramFiles: 'C:\\\\Program Files',
+  APPDATA: 'C:\\\\Users\\\\alice\\\\AppData\\\\Roaming',
+  LOCALAPPDATA: 'C:\\\\Users\\\\alice\\\\AppData\\\\Local',
+}};
+const existsFn = (p) => winFiles.has(p);
+const readFileFn = (p) => winFiles.get(p);
+
+const notifyArg = 'notify=["C:\\\\\\\\Program Files\\\\\\\\nodejs\\\\\\\\node.exe","C:\\\\\\\\oddjob.mjs","codex-notify","C:\\\\\\\\job"]';
+const spec = oj.buildSpawnSpec(
+  'C:\\\\Users\\\\alice\\\\AppData\\\\Roaming\\\\npm\\\\codex.cmd',
+  ['exec', '-c', notifyArg, '-c', 'model_reasoning_effort="high"', '-p', 'line1\\n%TEMP%\\nline2'],
+  {{ platform: 'win32', env: winEnv, homeDir: 'C:\\\\Users\\\\alice', existsFn, readFileFn }}
+);
+assert.equal(spec.command, 'C:\\\\Program Files\\\\nodejs\\\\node.exe');
+assert.equal(spec.args[0], 'C:\\\\Users\\\\alice\\\\AppData\\\\Roaming\\\\npm\\\\node_modules\\\\@openai\\\\codex\\\\bin\\\\codex.js');
+assert.equal(spec.args[3], notifyArg);
+assert.equal(spec.args[5], 'model_reasoning_effort="high"');
+assert.equal(spec.args[7], 'line1\\n%TEMP%\\nline2');
+assert.equal(spec.options.windowsHide, true);
+assert(!spec.options.windowsVerbatimArguments);
+
+assert.equal(
+  oj.findExecutable('git', {{ platform: 'win32', env: winEnv, homeDir: 'C:\\\\Users\\\\alice', existsFn }}),
+  'C:\\\\Program Files\\\\Git\\\\cmd\\\\git.exe'
+);
+
+const shSpec = oj.buildVerifySpawnSpec('./Tools/verify.sh', {{
+  platform: 'win32', env: winEnv, homeDir: 'C:\\\\Users\\\\alice', existsFn
+}});
+assert.equal(shSpec.command, 'C:\\\\Program Files\\\\Git\\\\bin\\\\bash.exe');
+assert.deepEqual(shSpec.args, ['-lc', './Tools/verify.sh']);
+const npmSpec = oj.buildVerifySpawnSpec('npm test', {{
+  platform: 'win32', env: winEnv, homeDir: 'C:\\\\Users\\\\alice', existsFn
+}});
+assert(npmSpec.command.toLowerCase().endsWith('cmd.exe'));
+
+const ordered = oj.discoverPrivateIPv4s({{
+  interfaces: {{
+    'vEthernet (WSL)': [{{ family: 'IPv4', internal: false, address: '172.24.16.1' }}],
+    'vEthernet (Default Switch)': [{{ family: 'IPv4', internal: false, address: '172.28.0.1' }}],
+    'Ethernet': [{{ family: 'IPv4', internal: false, address: '192.168.0.55' }}],
+    'Tailscale': [{{ family: 'IPv4', internal: false, address: '100.88.1.2' }}],
+  }},
+}});
+assert.equal(ordered[0], '192.168.0.55', JSON.stringify(ordered));
+assert.equal(ordered[ordered.length - 1].startsWith('172.'), true, JSON.stringify(ordered));
+
+const fakeHome = {json.dumps(str(tmp / 'win-defaults-home'))};
+fs.mkdirSync(path.join(fakeHome, '.codex'), {{ recursive: true }});
+fs.mkdirSync(path.join(fakeHome, '.claude'), {{ recursive: true }});
+fs.mkdirSync(path.join(fakeHome, '.kimi-code'), {{ recursive: true }});
+fs.writeFileSync(path.join(fakeHome, '.codex', 'config.toml'), 'model = "gpt-win-codex"\\nmodel_reasoning_effort = "high"\\n\\n[profiles.x]\\nmodel = "ignored"\\n');
+fs.writeFileSync(path.join(fakeHome, '.claude', 'settings.json'), JSON.stringify({{ model: 'claude-win', effortLevel: 'max' }}));
+fs.writeFileSync(path.join(fakeHome, '.kimi-code', 'config.toml'), 'default_model = "kimi-win"\\n[other]\\ndefault_model = "ignored"\\n');
+assert.deepEqual(oj.resolveClientDefaults('codex', {{ homeDir: fakeHome, env: {{}} }}), {{ model: 'gpt-win-codex', effort: 'high' }});
+assert.deepEqual(oj.resolveClientDefaults('claude', {{ homeDir: fakeHome, env: {{}} }}), {{ model: 'claude-win', effort: 'max' }});
+assert.deepEqual(oj.resolveClientDefaults('kimi', {{ homeDir: fakeHome, env: {{}} }}), {{ model: 'kimi-win', effort: '' }});
+console.log('WIN_ADAPT_UNIT_OK');
+"""
+    subprocess.run(["node", "--input-type=module", "-e", script], check=True)
+
+    bundle_file = tmp / "autocrlf-live.bundle"
+    subprocess.run(["git", "-C", str(repo_dir), "bundle", "create", str(bundle_file), "HEAD"], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    eng_script = f"""
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {{ execFileSync }} from 'node:child_process';
+import * as oj from {json.dumps(PORTABLE.as_uri())};
+const engRoot = {json.dumps(str(tmp / 'autocrlf-live-root'))};
+const engState = {json.dumps(str(tmp / 'autocrlf-live-state'))};
+const engine = new oj.WorkerEngine({{ root: engRoot, stateRoot: engState }});
+const res = await engine.handleUploadBundle('demo-repo', fs.readFileSync({json.dumps(str(bundle_file))}));
+assert.equal(res.status, 200);
+const val = execFileSync('git', ['-C', path.join(engRoot, 'repos', 'demo-repo.git'), 'config', '--get', 'core.autocrlf'], {{ encoding: 'utf8' }}).trim();
+assert.equal(val, 'false');
+console.log('AUTOCRLF_OK');
+"""
+    subprocess.run(["node", "--input-type=module", "-e", eng_script], check=True)
+    print("  OK")
+
+
 def main():
     procs = []
     tmp = Path(tempfile.mkdtemp(prefix="oddjob-portable-checks-"))
@@ -862,8 +964,9 @@ def main():
         test_6_legacy_bearer_compat(tmp, procs)
         test_7_service_install_and_win_helpers(tmp)
         test_8_audit_regressions(tmp, relay_url, fake_bin, repo_dir, procs)
+        test_9_windows_real_machine_adaptations(tmp, repo_dir, procs)
         stop_proc(relay_proc)
-        print("\nALL 8 PORTABLE CROSS-PLATFORM CHECKS PASSED!")
+        print("\nALL 9 PORTABLE CROSS-PLATFORM CHECKS PASSED!")
     finally:
         for p in reversed(procs):
             stop_proc(p)

@@ -687,19 +687,33 @@ export function parseBind(spec, { allowPublic = false } = {}) {
   return { none: false, host: cleanHost, port, privateOnlyAllInterfaces: false };
 }
 
-export function discoverPrivateIPv4s() {
-  const ifaces = os.networkInterfaces();
-  const out = [];
-  for (const entries of Object.values(ifaces)) {
+const VIRTUAL_IFACE_RE = /vethernet|wsl|hyper-v|docker|vbox|vmware|virbr|br-|utun|tun|tap|loopback/i;
+
+export function discoverPrivateIPv4s({ interfaces = os.networkInterfaces() } = {}) {
+  const ranked = [];
+  for (const [ifaceName, entries] of Object.entries(interfaces || {})) {
     if (!entries) continue;
+    const isVirtual = VIRTUAL_IFACE_RE.test(ifaceName);
     for (const e of entries) {
       if (e.family === 'IPv4' && !e.internal && isAllowedIP(e.address)) {
-        out.push(e.address);
+        const octets = e.address.split('.').map(Number);
+        const isRfc1918 =
+          octets[0] === 192 && octets[1] === 168 ||
+          octets[0] === 10 ||
+          (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31);
+        const tier = isVirtual ? 2 : isRfc1918 ? 0 : 1;
+        const subRank = octets[0] === 192 && octets[1] === 168 ? 0 : octets[0] === 10 ? 1 : 2;
+        ranked.push({ address: e.address, tier, subRank });
       }
     }
   }
+  ranked.sort((a, b) => a.tier - b.tier || a.subRank - b.subRank);
+  const out = [];
+  for (const item of ranked) {
+    if (!out.includes(item.address)) out.push(item.address);
+  }
   if (out.length === 0) out.push('127.0.0.1');
-  return [...new Set(out)];
+  return out;
 }
 
 // ============================================================================
@@ -960,10 +974,19 @@ export function findExecutable(
   if (isWin) {
     const appData = env.APPDATA || pathMod.join(homeDir, 'AppData', 'Roaming');
     const localAppData = env.LOCALAPPDATA || pathMod.join(homeDir, 'AppData', 'Local');
+    const progFiles = env.ProgramFiles || env.PROGRAMFILES || 'C:\\Program Files';
+    const progFilesX86 = env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
     dirs.push(
       pathMod.join(appData, 'npm'),
       pathMod.join(localAppData, 'Programs'),
-      pathMod.join(homeDir, '.local', 'bin')
+      pathMod.join(localAppData, 'Microsoft', 'WinGet', 'Links'),
+      pathMod.join(homeDir, 'scoop', 'shims'),
+      pathMod.join(homeDir, '.local', 'bin'),
+      pathMod.join(progFiles, 'Git', 'cmd'),
+      pathMod.join(progFiles, 'Git', 'bin'),
+      pathMod.join(progFilesX86, 'Git', 'cmd'),
+      pathMod.join(localAppData, 'Programs', 'Git', 'cmd'),
+      pathMod.join(localAppData, 'Programs', 'Git', 'bin')
     );
     if (name === 'claude') dirs.push(pathMod.join(homeDir, '.claude', 'local'));
     if (name === 'kimi') dirs.push(pathMod.join(homeDir, '.kimi-code', 'bin'));
@@ -1029,16 +1052,88 @@ export function findExecutable(
 }
 
 export function quoteCmdArg(arg) {
-  const s = String(arg);
+  const s = String(arg).replace(/%/g, '%%');
   if (s.length === 0) return '""';
   // Quote for cmd.exe /s /c invocation
   if (!/[\s"&|<>^()%!]/.test(s)) return s;
   return '"' + s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1') + '"';
 }
 
-export function buildSpawnSpec(executable, args = [], { platform = process.platform, env = process.env } = {}) {
+export function resolveWinCmdShim(
+  executable,
+  {
+    platform = process.platform,
+    env = process.env,
+    homeDir = os.homedir(),
+    existsFn = null,
+    readFileFn = null,
+  } = {}
+) {
+  if (platform !== 'win32' || !/\.(cmd|bat)$/i.test(executable)) return null;
+  const checkFile = (p) => {
+    if (existsFn) return Boolean(existsFn(p));
+    try {
+      return fs.statSync(p).isFile();
+    } catch {
+      return false;
+    }
+  };
+  let content = '';
+  try {
+    if (readFileFn) {
+      content = String(readFileFn(executable) || '');
+    } else {
+      const st = fs.statSync(executable);
+      if (!st.isFile() || st.size > 16384) return null;
+      content = fs.readFileSync(executable, 'utf8');
+    }
+  } catch {
+    return null;
+  }
+  const m = content.match(/"(?:%~?dp0%?)[\\/]([^"\r\n]+?\.(?:c?m?js|exe))"\s+%\*/i);
+  if (!m) return null;
+  const relTarget = m[1].replace(/\//g, '\\');
+  const shimDir = path.win32.dirname(executable);
+  const resolved = path.win32.normalize(path.win32.join(shimDir, relTarget));
+  if (!checkFile(resolved)) return null;
+  if (/\.exe$/i.test(resolved)) {
+    return { command: resolved, prefixArgs: [] };
+  }
+  const bundledNode = path.win32.join(shimDir, 'node.exe');
+  const nodeExe = checkFile(bundledNode)
+    ? bundledNode
+    : findExecutable('node', { platform, env, homeDir, existsFn }) ||
+      (process.platform === 'win32' ? process.execPath : 'node');
+  return { command: nodeExe, prefixArgs: [resolved] };
+}
+
+export function buildSpawnSpec(
+  executable,
+  args = [],
+  {
+    platform = process.platform,
+    env = process.env,
+    homeDir = os.homedir(),
+    existsFn = null,
+    readFileFn = null,
+  } = {}
+) {
   const isWin = platform === 'win32';
   if (isWin && /\.(cmd|bat)$/i.test(executable)) {
+    const unwrapped = resolveWinCmdShim(executable, {
+      platform,
+      env,
+      homeDir,
+      existsFn,
+      readFileFn,
+    });
+    if (unwrapped) {
+      return {
+        command: unwrapped.command,
+        args: [...unwrapped.prefixArgs, ...args],
+        options: { windowsHide: true },
+      };
+    }
     const comspec = env.ComSpec || env.COMSPEC || 'cmd.exe';
     const cmdLine = '"' + [quoteCmdArg(executable), ...args.map(quoteCmdArg)].join(' ') + '"';
     return {
@@ -1054,8 +1149,47 @@ export function buildSpawnSpec(executable, args = [], { platform = process.platf
   };
 }
 
-export function buildVerifySpawnSpec(command, { platform = process.platform, env = process.env } = {}) {
+export function findWinGitBash({ env = process.env, homeDir = os.homedir(), existsFn = null } = {}) {
+  const checkFile = (p) => {
+    if (existsFn) return Boolean(existsFn(p));
+    try {
+      return fs.statSync(p).isFile();
+    } catch {
+      return false;
+    }
+  };
+  const progFiles = env.ProgramFiles || env.PROGRAMFILES || 'C:\\Program Files';
+  const progFilesX86 = env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+  const localAppData = env.LOCALAPPDATA || path.win32.join(homeDir, 'AppData', 'Local');
+  const candidates = [
+    path.win32.join(progFiles, 'Git', 'bin', 'bash.exe'),
+    path.win32.join(progFiles, 'Git', 'usr', 'bin', 'bash.exe'),
+    path.win32.join(progFilesX86, 'Git', 'bin', 'bash.exe'),
+    path.win32.join(localAppData, 'Programs', 'Git', 'bin', 'bash.exe'),
+    path.win32.join(localAppData, 'Programs', 'Git', 'usr', 'bin', 'bash.exe'),
+  ];
+  for (const c of candidates) {
+    if (checkFile(c)) return c;
+  }
+  return findExecutable('bash', { platform: 'win32', env, homeDir, existsFn });
+}
+
+export function buildVerifySpawnSpec(
+  command,
+  { platform = process.platform, env = process.env, homeDir = os.homedir(), existsFn = null } = {}
+) {
   if (platform === 'win32') {
+    const trimmed = String(command || '').trim();
+    if (/^(?:\.\.?\/|sh\s+|bash\s+)/i.test(trimmed)) {
+      const bashExe = findWinGitBash({ env, homeDir, existsFn });
+      if (bashExe) {
+        return {
+          command: bashExe,
+          args: ['-lc', command],
+          options: { windowsHide: true },
+        };
+      }
+    }
     const comspec = env.ComSpec || env.COMSPEC || 'cmd.exe';
     return {
       command: comspec,
@@ -1192,9 +1326,16 @@ export function stripParentSessionEnv(
     const pathKey = Object.keys(out).find((k) => k.toLowerCase() === 'path') || 'PATH';
     const existing = (out[pathKey] || '').split(';').filter(Boolean);
     const appData = out.APPDATA || path.win32.join(homeDir, 'AppData', 'Roaming');
+    const localAppData = out.LOCALAPPDATA || path.win32.join(homeDir, 'AppData', 'Local');
+    const progFiles = out.ProgramFiles || out.PROGRAMFILES || 'C:\\Program Files';
     const extras = [
       path.win32.join(appData, 'npm'),
+      path.win32.join(localAppData, 'Microsoft', 'WinGet', 'Links'),
+      path.win32.join(homeDir, 'scoop', 'shims'),
       path.win32.join(homeDir, '.local', 'bin'),
+      path.win32.join(progFiles, 'Git', 'cmd'),
+      path.win32.join(progFiles, 'Git', 'bin'),
+      path.win32.join(localAppData, 'Programs', 'Git', 'cmd'),
     ];
     for (const p of extras) {
       if (!existing.some((e) => e.toLowerCase() === p.toLowerCase())) existing.push(p);
@@ -1202,6 +1343,54 @@ export function stripParentSessionEnv(
     out[pathKey] = existing.join(';');
   }
   return out;
+}
+
+function readTopLevelTomlString(filePath, key) {
+  let raw = '';
+  try {
+    raw = fs.readFileSync(filePath, 'utf8');
+  } catch {
+    return null;
+  }
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (trimmed.startsWith('[')) break; // top-level keys only
+    const eq = trimmed.indexOf('=');
+    if (eq === -1) continue;
+    const k = trimmed.slice(0, eq).trim();
+    if (k !== key) continue;
+    let v = trimmed.slice(eq + 1).trim();
+    const m = v.match(/^"((?:[^"\\]|\\.)*)"|^'([^']*)'/);
+    if (m) return m[1] !== undefined ? m[1] : m[2];
+  }
+  return null;
+}
+
+export function resolveClientDefaults(runner, { homeDir = os.homedir(), env = process.env } = {}) {
+  if (runner === 'codex') {
+    const codexHome = (env.CODEX_HOME || '').trim() || path.join(homeDir, '.codex');
+    const cfgPath = path.join(codexHome, 'config.toml');
+    return {
+      model: readTopLevelTomlString(cfgPath, 'model') || '',
+      effort: readTopLevelTomlString(cfgPath, 'model_reasoning_effort') || '',
+    };
+  }
+  if (runner === 'claude') {
+    const obj = readJSONOrNull(path.join(homeDir, '.claude', 'settings.json')) || {};
+    return {
+      model: typeof obj.model === 'string' ? obj.model.trim() : '',
+      effort: typeof obj.effortLevel === 'string' ? obj.effortLevel.trim() : '',
+    };
+  }
+  if (runner === 'kimi') {
+    const cfgPath = path.join(homeDir, '.kimi-code', 'config.toml');
+    return {
+      model: readTopLevelTomlString(cfgPath, 'default_model') || '',
+      effort: '',
+    };
+  }
+  return { model: '', effort: '' };
 }
 
 export function validateRunner(runner, model = '', effort = '', extraDirs = []) {
@@ -1442,10 +1631,18 @@ WantedBy=default.target
   }
   if (platform === 'win32') {
     const taskName = 'OddjobWorker';
-    const tr = `"${nodePath}" "${scriptPath}" worker-serve --state-root "${stateRoot}"`;
+    const vbsPath = path.win32.join(stateRoot, 'run-worker.vbs');
+    const logPath = path.win32.join(stateRoot, 'worker.log');
+    const vbsEscape = (s) => String(s).replace(/"/g, '""');
+    const rawCmd = `"${nodePath}" "${scriptPath}" worker-serve --state-root "${stateRoot}" --log-file "${logPath}"`;
+    const vbsContent = `Set WshShell = CreateObject("WScript.Shell")\r\nWshShell.Run "${vbsEscape(rawCmd)}", 0, False\r\n`;
+    const tr = `wscript.exe //B //Nologo "${vbsPath}"`;
     return {
       kind: 'schtasks',
       taskName,
+      vbsPath,
+      vbsContent,
+      logPath,
       installArgs: ['/Create', '/F', '/TN', taskName, '/SC', 'ONLOGON', '/TR', tr],
       queryArgs: ['/Query', '/TN', taskName],
       uninstallArgs: ['/Delete', '/F', '/TN', taskName],
@@ -2288,6 +2485,8 @@ export class WorkerEngine {
             throw new Error(`git init --bare failed: ${initRes.stderr}`);
           }
         }
+        // Prevent Windows global core.autocrlf=true from mutating LF sources in worker worktrees.
+        await runGitAsync(bare, ['config', 'core.autocrlf', 'false'], 10000);
         const unbundleRes = await runGitAsync(bare, ['bundle', 'unbundle', tmp], 120000);
         if (unbundleRes.exitCode !== 0) {
           throw new Error(`git bundle unbundle failed: ${unbundleRes.stderr}`);
@@ -2837,6 +3036,7 @@ export async function startWorkerServer({
   tokenFile = null,
   root = null,
   slots = null,
+  logFile = null,
   stateRoot = getStateRoot(),
 } = {}) {
   const cfg = loadWorkerConfig(stateRoot);
@@ -2846,6 +3046,18 @@ export async function startWorkerServer({
   const workerRoot = root
     ? path.resolve(expandTilde(root))
     : path.join(stateRoot, 'worker');
+  const logFilePath = logFile ? path.resolve(expandTilde(logFile)) : null;
+  const appendDaemonLog = (line) => {
+    if (!logFilePath) return;
+    try {
+      fs.mkdirSync(path.dirname(logFilePath), { recursive: true });
+      fs.appendFileSync(logFilePath, line.endsWith('\n') ? line : line + '\n', { mode: 0o600 });
+    } catch {
+      // ignore log error
+    }
+  };
+  const pidFilePath = path.join(stateRoot, 'worker-daemon.pid');
+  writeFileAtomicSecure(pidFilePath, `${process.pid}\n`);
 
   const identity = loadOrCreateIdentity(stateRoot);
   const engine = new WorkerEngine({
@@ -3060,7 +3272,9 @@ export async function startWorkerServer({
     arch: normalizeArch(),
     runners: engine.detectedRunners(),
   };
-  process.stdout.write(JSON.stringify(readyInfo) + '\n');
+  const readyLine = JSON.stringify(readyInfo) + '\n';
+  process.stdout.write(readyLine);
+  appendDaemonLog(readyLine);
 
   const close = async () => {
     stopController.abort();
@@ -3071,6 +3285,12 @@ export async function startWorkerServer({
       });
     }
     await Promise.allSettled(pollerTasks);
+    try {
+      const cur = Number(fs.readFileSync(pidFilePath, 'utf8').trim());
+      if (cur === process.pid) fs.unlinkSync(pidFilePath);
+    } catch {
+      // ignore
+    }
   };
 
   return { server, port: actualPort, bind: actualBind, close, readyInfo };
@@ -3872,7 +4092,10 @@ function launchJob(opts, { stateRoot = getStateRoot() } = {}) {
   } = opts;
 
   if (!validJobId(jobId)) throw new Error(`Invalid --job-id: ${jobId}`);
-  validateRunner(runner, model, effort, extraDirs);
+  const defaults = target ? { model: '', effort: '' } : resolveClientDefaults(runner);
+  const effectiveModel = model || defaults.model || '';
+  const effectiveEffort = effort || defaults.effort || '';
+  validateRunner(runner, effectiveModel, effectiveEffort, extraDirs);
   if (returnTo !== 'wait') {
     throw new Error('Portable oddjob currently supports --return-to wait');
   }
@@ -3962,8 +4185,8 @@ function launchJob(opts, { stateRoot = getStateRoot() } = {}) {
       session_id: '',
       return_to: 'wait',
       runner,
-      model,
-      effort,
+      model: effectiveModel,
+      effort: effectiveEffort,
       extra_dirs: resolvedExtraDirs,
       skip_git_repo_check: Boolean(skipGit),
       started_at: Date.now() / 1000,
@@ -4008,8 +4231,8 @@ function launchJob(opts, { stateRoot = getStateRoot() } = {}) {
       runner,
       executor: RUNNER_DISPLAY_NAMES[runner] || runner,
       supervisor_pid: child.pid,
-      model,
-      effort,
+      model: effectiveModel,
+      effort: effectiveEffort,
       worktree: worktreeAbs,
       branch,
       base_sha: baseSha,
@@ -5140,7 +5363,7 @@ async function getJobStatus(jobRef, stateRoot = getStateRoot()) {
 // Worker Service Install / Status / Uninstall
 // ============================================================================
 
-function runWorkerInstall({
+async function runWorkerInstall({
   bind = 'private:47621',
   relay = '',
   slots = 2,
@@ -5148,7 +5371,7 @@ function runWorkerInstall({
   dryRun = false,
   stateRoot = getStateRoot(),
 }) {
-  parseBind(bind, { allowPublic: false });
+  const parsedBind = parseBind(bind, { allowPublic: false });
   const identity = loadOrCreateIdentity(stateRoot);
   const cfg = {
     bind,
@@ -5160,6 +5383,8 @@ function runWorkerInstall({
 
   const spec = generateServiceSpec(process.platform, { stateRoot });
   const effectiveDryRun = dryRun || process.env.ODDJOB_SERVICE_DRY_RUN === '1';
+  const pidFilePath = path.join(stateRoot, 'worker-daemon.pid');
+  let startedPid = null;
 
   if (!effectiveDryRun) {
     if (spec.kind === 'launchd') {
@@ -5181,20 +5406,48 @@ function runWorkerInstall({
         throw new Error(`systemctl enable failed: ${(res.stderr || '').trim()}`);
       }
     } else if (spec.kind === 'schtasks') {
+      try {
+        const oldPid = Number(fs.readFileSync(pidFilePath, 'utf8').trim());
+        if (oldPid > 1 && isPidAlive(oldPid)) {
+          await terminateSubtree(oldPid);
+        }
+      } catch {
+        // no prior daemon
+      }
+      writeFileAtomicSecure(spec.vbsPath, spec.vbsContent);
       const res = spawnSync('schtasks', spec.installArgs, { encoding: 'utf8', windowsHide: true });
       if (res.status !== 0) {
         throw new Error(`schtasks /Create failed: ${(res.stderr || '').trim()}`);
       }
+      const child = spawn(
+        process.execPath,
+        [SCRIPT_PATH, 'worker-serve', '--state-root', stateRoot, '--log-file', spec.logPath],
+        {
+          detached: true,
+          windowsHide: true,
+          stdio: 'ignore',
+          env: { ...process.env, ODDJOB_HOME: stateRoot },
+        }
+      );
+      startedPid = child.pid || null;
+      child.unref();
     }
   }
 
-  return {
+  const receipt = {
     status: effectiveDryRun ? 'configured_dry_run' : 'installed',
     device_id: identity.device_id,
     config: cfg,
     service: spec.kind,
     service_path: spec.servicePath || spec.taskName,
   };
+  if (spec.vbsPath) receipt.launcher_script = spec.vbsPath;
+  if (startedPid) receipt.pid = startedPid;
+  if (process.platform === 'win32' && !parsedBind.none) {
+    const port = parsedBind.port || 47621;
+    receipt.firewall_hint = `If LAN peers cannot reach port ${port}, allow it in an elevated PowerShell: New-NetFirewallRule -DisplayName "Oddjob Worker" -Direction Inbound -Protocol TCP -LocalPort ${port} -Profile Private -Action Allow`;
+  }
+  return receipt;
 }
 
 function runWorkerStatus({ stateRoot = getStateRoot() } = {}) {
@@ -5209,6 +5462,17 @@ function runWorkerStatus({ stateRoot = getStateRoot() } = {}) {
     const res = spawnSync('schtasks', spec.queryArgs, { stdio: 'ignore', windowsHide: true });
     installed = res.status === 0;
   }
+  let daemonPid = null;
+  let running = false;
+  try {
+    const p = Number(fs.readFileSync(path.join(stateRoot, 'worker-daemon.pid'), 'utf8').trim());
+    if (p > 1 && isPidAlive(p)) {
+      daemonPid = p;
+      running = true;
+    }
+  } catch {
+    // not running
+  }
   return {
     device_id: identity.device_id,
     hostname: os.hostname(),
@@ -5220,12 +5484,15 @@ function runWorkerStatus({ stateRoot = getStateRoot() } = {}) {
     service: spec.kind,
     service_path: spec.servicePath || spec.taskName,
     installed,
+    running,
+    pid: daemonPid,
   };
 }
 
-function runWorkerUninstall({ dryRun = false, stateRoot = getStateRoot() } = {}) {
+async function runWorkerUninstall({ dryRun = false, stateRoot = getStateRoot() } = {}) {
   const spec = generateServiceSpec(process.platform, { stateRoot });
   const effectiveDryRun = dryRun || process.env.ODDJOB_SERVICE_DRY_RUN === '1';
+  const pidFilePath = path.join(stateRoot, 'worker-daemon.pid');
   if (!effectiveDryRun) {
     if (spec.kind === 'launchd') {
       spawnSync('launchctl', ['unload', spec.servicePath], { stdio: 'ignore' });
@@ -5235,7 +5502,19 @@ function runWorkerUninstall({ dryRun = false, stateRoot = getStateRoot() } = {})
       try { fs.unlinkSync(spec.servicePath); } catch { /* ignore */ }
       spawnSync('systemctl', ['--user', 'daemon-reload'], { stdio: 'ignore' });
     } else if (spec.kind === 'schtasks') {
+      try {
+        const oldPid = Number(fs.readFileSync(pidFilePath, 'utf8').trim());
+        if (oldPid > 1 && isPidAlive(oldPid)) {
+          await terminateSubtree(oldPid);
+        }
+      } catch {
+        // ignore
+      }
+      try { fs.unlinkSync(pidFilePath); } catch { /* ignore */ }
       spawnSync('schtasks', spec.uninstallArgs, { stdio: 'ignore', windowsHide: true });
+      if (spec.vbsPath) {
+        try { fs.unlinkSync(spec.vbsPath); } catch { /* ignore */ }
+      }
     }
   }
   return {
@@ -5459,7 +5738,7 @@ async function main() {
 
   if (cmd === 'worker-serve') {
     const { opts } = parseFlags(args.slice(1), {
-      valueFlags: ['--bind', '--relay', '--token-file', '--root', '--slots', '--state-root'],
+      valueFlags: ['--bind', '--relay', '--token-file', '--root', '--slots', '--state-root', '--log-file'],
     });
     const resolvedStateRoot = opts['--state-root']
       ? path.resolve(expandTilde(opts['--state-root']))
@@ -5473,6 +5752,7 @@ async function main() {
       tokenFile: opts['--token-file'] || null,
       root: opts['--root'] || null,
       slots: opts['--slots'] !== undefined ? Number(opts['--slots']) : null,
+      logFile: opts['--log-file'] || null,
       stateRoot: resolvedStateRoot,
     });
     const shutdown = async () => {
@@ -5508,7 +5788,7 @@ async function main() {
         valueFlags: ['--bind', '--relay', '--slots', '--tags'],
         boolFlags: ['--dry-run'],
       });
-      const out = runWorkerInstall({
+      const out = await runWorkerInstall({
         bind: opts['--bind'] || 'private:47621',
         relay: opts['--relay'] || '',
         slots: opts['--slots'] ? Number(opts['--slots']) : 2,
@@ -5524,7 +5804,7 @@ async function main() {
     }
     if (sub === 'uninstall') {
       const { opts } = parseFlags(args.slice(2), { boolFlags: ['--dry-run'] });
-      process.stdout.write(JSON.stringify(runWorkerUninstall({ dryRun: Boolean(opts['--dry-run']) })) + '\n');
+      process.stdout.write(JSON.stringify(await runWorkerUninstall({ dryRun: Boolean(opts['--dry-run']) })) + '\n');
       return;
     }
     if (sub === 'peers') {
