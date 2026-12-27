@@ -242,62 +242,68 @@ package enum AgentDispatch {
         }
 
         let worktree: String
-        if let wtURL = autoWorktreeURL {
-            do {
+        var createdAutoWorktree = false
+        var regURL: URL? = nil
+        do {
+            if let wtURL = autoWorktreeURL {
                 try fm.createDirectory(at: wtURL.deletingLastPathComponent(), withIntermediateDirectories: true)
                 _ = try git(repo, "worktree", "add", wtURL.path, "-b", "exp/\(id)")
+                createdAutoWorktree = true
                 worktree = try directory(wtURL.path)
-            } catch {
-                try? fm.removeItem(at: path)
-                throw error
+            } else {
+                worktree = existingWorktree
             }
-        } else {
-            worktree = existingWorktree
-        }
-        let gitDir = explicitGitDir ?? worktree
+            let gitDir = explicitGitDir ?? worktree
 
-        var base = ""
-        var branch = ""
-        if !skipGit || options["--git-worktree"] != nil ||
-            fm.fileExists(atPath: gitDir + "/.git") {
-            do {
+            var base = ""
+            var branch = ""
+            if !skipGit || options["--git-worktree"] != nil ||
+                fm.fileExists(atPath: gitDir + "/.git") {
                 base = try git(gitDir, "rev-parse", "HEAD")
                 branch = try git(gitDir, "rev-parse", "--abbrev-ref", "HEAD")
-            } catch {
-                try? fm.removeItem(at: path)
-                throw error
             }
-        }
-        let record = DispatchRecord(
-            job_id: id, repo: repo, worktree: worktree, primary_git_worktree: gitDir, branch: branch, base_sha: base,
-            session_id: session, return_to: route, runner: runner, model: model, effort: effort,
-            extra_dirs: extraDirs, skip_git_repo_check: skipGit, started_at: Date().timeIntervalSince1970,
-            timeout_sec: timeoutSec, verify_command: verifyCommand, verify_retries: verifyRetries,
-            verify_timeout_sec: verifyTimeoutSec,
-            target: resolvedTargetName, token_file: tokenFile
-        )
-        let job = AgentJob(path.path)
-        try Data(prompt.utf8).write(to: job.file("prompt.txt"), options: .atomic)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]
-        try encoder.encode(record).write(to: job.file("meta.json"), options: .atomic)
-        let digest = SHA256.hash(data: Data(job.dir.path.utf8)).prefix(6).map { String(format: "%02x", $0) }.joined()
-        let registration: [String: Any] = ["job_id": id, "job_dir": job.dir.path, "started_at": record.started_at]
-        try AgentJob.writeJSON(registration, to: AgentJob.registry.appendingPathComponent("\(id)-\(digest).json"))
+            let record = DispatchRecord(
+                job_id: id, repo: repo, worktree: worktree, primary_git_worktree: gitDir, branch: branch, base_sha: base,
+                session_id: session, return_to: route, runner: runner, model: model, effort: effort,
+                extra_dirs: extraDirs, skip_git_repo_check: skipGit, started_at: Date().timeIntervalSince1970,
+                timeout_sec: timeoutSec, verify_command: verifyCommand, verify_retries: verifyRetries,
+                verify_timeout_sec: verifyTimeoutSec,
+                target: resolvedTargetName, token_file: tokenFile
+            )
+            let job = AgentJob(path.path)
+            try Data(prompt.utf8).write(to: job.file("prompt.txt"), options: .atomic)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]
+            try encoder.encode(record).write(to: job.file("meta.json"), options: .atomic)
+            let digest = SHA256.hash(data: Data(job.dir.path.utf8)).prefix(6).map { String(format: "%02x", $0) }.joined()
+            let registration: [String: Any] = ["job_id": id, "job_dir": job.dir.path, "started_at": record.started_at]
+            let rURL = AgentJob.registry.appendingPathComponent("\(id)-\(digest).json")
+            regURL = rURL
+            try AgentJob.writeJSON(registration, to: rURL)
 
-        let pid = try startSupervisor(job)
-        var receipt: [String: Any] = [
-            "status": "dispatched", "job_id": id, "runner": runner.rawValue, "executor": runner.name, "supervisor_pid": pid,
-            "model": model, "effort": effort, "worktree": worktree, "branch": branch,
-            "base_sha": base, "job_dir": job.dir.path, "return_to": route.rawValue,
-        ]
-        if let resolvedTargetName {
-            receipt["target"] = resolvedTargetName
+            let pid = try startSupervisor(job)
+            var receipt: [String: Any] = [
+                "status": "dispatched", "job_id": id, "runner": runner.rawValue, "executor": runner.name, "supervisor_pid": pid,
+                "model": model, "effort": effort, "worktree": worktree, "branch": branch,
+                "base_sha": base, "job_dir": job.dir.path, "return_to": route.rawValue,
+            ]
+            if let resolvedTargetName {
+                receipt["target"] = resolvedTargetName
+            }
+            if autoWorktree {
+                receipt["created_worktree"] = true
+            }
+            return receipt
+        } catch {
+            if let rURL = regURL { try? fm.removeItem(at: rURL) }
+            try? fm.removeItem(at: path)
+            if createdAutoWorktree, let wtURL = autoWorktreeURL {
+                _ = try? git(repo, "worktree", "remove", "--force", wtURL.path)
+                _ = try? git(repo, "branch", "-D", "exp/\(id)")
+                try? fm.removeItem(at: wtURL)
+            }
+            throw error
         }
-        if autoWorktree {
-            receipt["created_worktree"] = true
-        }
-        return receipt
     }
 
     // A separate POSIX session and closed inherited descriptors let the caller exit immediately.
@@ -336,14 +342,15 @@ package enum AgentDispatch {
         guard target.wholeMatch(of: /[\p{L}\p{N}_-][\p{L}\p{N}_.-]*/) != nil, target.utf8.count <= 220 else {
             throw WatchError("找不到任务 \(target)")
         }
+        var matches: [String] = []
+        var seen = Set<String>()
         let runs = AgentJob.runs
         let candidate = AgentJob(runs.appendingPathComponent(target, isDirectory: true).path)
         if candidate.dir.deletingLastPathComponent().path == runs.resolvingSymlinksInPath().path,
-           fm.fileExists(atPath: candidate.file("meta.json").path) {
-            return candidate
+           fm.fileExists(atPath: candidate.file("meta.json").path),
+           seen.insert(candidate.dir.path).inserted {
+            matches.append(candidate.dir.path)
         }
-        var matches: [String] = []
-        var seen = Set<String>()
         if let files = try? fm.contentsOfDirectory(at: AgentJob.registry, includingPropertiesForKeys: nil) {
             for entry in files where entry.pathExtension == "json" {
                 guard let data = try? Data(contentsOf: entry),

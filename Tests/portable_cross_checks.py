@@ -453,7 +453,7 @@ def test_3_and_4_relay_pair_and_e2e_job(tmp: Path, relay_url: str, procs):
             "--prompt-file", str(prompt_file),
             "--target", "tag:gpu",
             "--runner", "codex",
-            "--verify", "grep -q v2 feature.txt",
+            "--verify", "git grep -q v2 -- feature.txt",
             "--verify-retries", "1",
             "--return-to", "wait",
         ],
@@ -489,7 +489,15 @@ def test_3_and_4_relay_pair_and_e2e_job(tmp: Path, relay_url: str, procs):
     assert (job_dir / "last_message.txt").exists()
     assert "[wait] collected" in (job_dir / "callback.log").read_text(encoding="utf-8")
 
-    # Verify remote worktree cleaned up
+    # Verify remote worktree cleaned up (eventual check because result.json is persisted before DELETE)
+    cleanup_deadline = time.time() + 5.0
+    while time.time() < cleanup_deadline:
+        if (
+            not (worker_home / "worker" / "worktrees" / "relay-job-1").exists()
+            and not (worker_home / "worker" / "runs" / "relay-job-1").exists()
+        ):
+            break
+        time.sleep(0.05)
     assert not (worker_home / "worker" / "worktrees" / "relay-job-1").exists()
     assert not (worker_home / "worker" / "runs" / "relay-job-1").exists()
 

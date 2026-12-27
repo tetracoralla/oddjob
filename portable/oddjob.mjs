@@ -833,7 +833,24 @@ export function loadOrCreateIdentity(stateRoot = getStateRoot()) {
     ) {
       throw new Error(`Corrupted or unsupported identity.json schema at ${filePath}`);
     }
-    const computed = deriveDeviceId(b64uDecode(existing.sign_pub));
+    let signPubRaw, signPrivRaw, encPubRaw, encPrivRaw;
+    try {
+      signPubRaw = b64uDecode(existing.sign_pub);
+      signPrivRaw = b64uDecode(existing.sign_priv);
+      encPubRaw = b64uDecode(existing.enc_pub);
+      encPrivRaw = b64uDecode(existing.enc_priv);
+    } catch (err) {
+      throw new Error(`Corrupted identity.json (invalid key encoding) at ${filePath}: ${err ? err.message : err}`);
+    }
+    if (
+      signPubRaw.length !== 32 ||
+      signPrivRaw.length !== 32 ||
+      encPubRaw.length !== 32 ||
+      encPrivRaw.length !== 32
+    ) {
+      throw new Error(`Corrupted identity.json: invalid key length at ${filePath}`);
+    }
+    const computed = deriveDeviceId(signPubRaw);
     if (computed !== existing.device_id) {
       throw new Error(`Corrupted identity.json: device_id mismatch at ${filePath}`);
     }
@@ -1085,7 +1102,8 @@ export function isPidAlive(pid) {
 }
 
 export async function terminateSubtree(pid, { platform = process.platform } = {}) {
-  const plan = buildKillSubtreePlan(pid, { platform });
+  const numPid = Number(pid);
+  const plan = buildKillSubtreePlan(numPid, { platform });
   if (plan.kind === 'noop') return true;
   if (plan.kind === 'taskkill') {
     let res = null;
@@ -1094,18 +1112,18 @@ export async function terminateSubtree(pid, { platform = process.platform } = {}
     } catch {
       res = { error: new Error('taskkill failed'), status: -1 };
     }
-    if ((res && (res.error || res.status !== 0)) && isPidAlive(plan.pid)) {
+    if ((res && (res.error || res.status !== 0)) && isPidAlive(numPid)) {
       try {
-        process.kill(plan.pid, 'SIGKILL');
+        process.kill(numPid, 'SIGKILL');
       } catch {
         // ignore
       }
     }
     for (let i = 0; i < 10; i++) {
-      if (!isPidAlive(plan.pid)) return true;
+      if (!isPidAlive(numPid)) return true;
       await sleep(50);
     }
-    return !isPidAlive(plan.pid);
+    return !isPidAlive(numPid);
   }
   try {
     process.kill(plan.pgid, 'SIGTERM');
@@ -2354,8 +2372,9 @@ export class WorkerEngine {
           });
           createdGitWorktree = true;
         } else {
+          const existed = fs.existsSync(wt);
           ensureDirSecure(wt);
-          createdWorktreeDir = true;
+          createdWorktreeDir = !existed;
         }
 
         const promptFile = path.join(this.root, `prompt-${jobId}.txt`);
@@ -2461,7 +2480,7 @@ export class WorkerEngine {
             writeFileAtomicSecure(path.join(runDir, 'changes.diff'), diffRes.stdout);
           }
         }
-        const stRes = await runGitAsync(wt, ['status', '--porcelain'], 15000);
+        const stRes = await runGitAsync(wt, ['status', '--porcelain', '--untracked-files=all'], 15000);
         if (stRes.exitCode !== 0) {
           throw new Error(`git status failed: ${stRes.stderr}`);
         }
@@ -2481,10 +2500,12 @@ export class WorkerEngine {
               env: gitEnv,
               rawStdout: true,
             });
-            if (dirtyDiff.exitCode !== 0 || dirtyDiff.stdout.length === 0) {
+            if (dirtyDiff.exitCode !== 0) {
               throw new Error(`Failed to export uncommitted changes (including untracked files): ${dirtyDiff.stderr}`);
             }
-            writeFileAtomicSecure(path.join(runDir, 'uncommitted.patch'), dirtyDiff.stdout);
+            if (dirtyDiff.stdout.length > 0) {
+              writeFileAtomicSecure(path.join(runDir, 'uncommitted.patch'), dirtyDiff.stdout);
+            }
           } finally {
             try { fs.unlinkSync(tmpIndex); } catch { /* ignore */ }
           }
@@ -2568,6 +2589,7 @@ export class WorkerEngine {
         job_id: jobId,
         hostname: this.localHostname(),
         state: 'failed',
+        retain_remote: true,
         result: {
           job_id: jobId,
           exit_code: 1,
@@ -2598,12 +2620,15 @@ export class WorkerEngine {
     if (!fs.existsSync(runDir)) {
       return { status: 404, body: { ok: false, error: 'job not found' } };
     }
+    if (fs.existsSync(path.join(runDir, 'result.json'))) {
+      return { status: 200, body: { ok: true, job_id: jobId, cancelled: false, already_finished: true } };
+    }
     try {
       await cancelJob(runDir, { stateRoot: this.stateRoot });
-    } catch {
-      // ignore if already finished
+      return { status: 200, body: { ok: true, job_id: jobId, cancelled: true } };
+    } catch (err) {
+      return { status: 500, body: { ok: false, error: err ? err.message : 'cancel failed' } };
     }
-    return { status: 200, body: { ok: true, job_id: jobId, cancelled: true } };
   }
 
   async handleDelete(jobId) {
@@ -3137,6 +3162,15 @@ async function runWorkerPair({
     }
   } else if (!parsedBind.none && !shouldOmitLan && resolvedLanUrls.length === 0 && parsedBind.port > 0) {
     resolvedLanUrls = deriveLanUrls(parsedBind.port);
+  }
+
+  if (!effectiveRelay && resolvedLanUrls.length === 0) {
+    if (tempServer) {
+      tempServer.closeAllConnections?.();
+      tempServer.close();
+      tempServer = null;
+    }
+    throw new Error('Cannot create pairing code with zero endpoints: configure --relay or omit --bind none / --lan-url none');
   }
 
   const offerObj = {
@@ -3787,13 +3821,14 @@ function resolveJobDir(target, stateRoot = getStateRoot()) {
   if (!validJobId(target)) {
     throw new Error(`Job not found: ${target}`);
   }
-  const candidate = path.join(getDefaultRunsDir(stateRoot), target);
-  if (fs.existsSync(path.join(candidate, 'meta.json'))) {
-    return candidate;
-  }
-  const regDir = getRegistryDir(stateRoot);
   const matches = [];
   const seen = new Set();
+  const candidate = path.resolve(path.join(getDefaultRunsDir(stateRoot), target));
+  if (fs.existsSync(path.join(candidate, 'meta.json'))) {
+    seen.add(candidate);
+    matches.push(candidate);
+  }
+  const regDir = getRegistryDir(stateRoot);
   if (fs.existsSync(regDir)) {
     for (const file of fs.readdirSync(regDir)) {
       if (!file.endsWith('.json')) continue;
@@ -3887,103 +3922,115 @@ function launchJob(opts, { stateRoot = getStateRoot() } = {}) {
   }
 
   let worktreeAbs;
-  if (autoWtPath) {
-    try {
+  let createdAutoWorktree = false;
+  let regPath = null;
+  try {
+    if (autoWtPath) {
       fs.mkdirSync(path.dirname(autoWtPath), { recursive: true });
       runGitSyncOrThrow(repoAbs, ['worktree', 'add', autoWtPath, '-b', `exp/${jobId}`]);
+      createdAutoWorktree = true;
       worktreeAbs = fs.realpathSync(autoWtPath);
-    } catch (err) {
-      fs.rmSync(jobDir, { recursive: true, force: true });
-      throw err;
-    }
-  } else {
-    worktreeAbs = path.resolve(expandTilde(rawWorktree));
-    if (!fs.existsSync(worktreeAbs) || !fs.statSync(worktreeAbs).isDirectory()) {
-      fs.rmSync(jobDir, { recursive: true, force: true });
-      throw new Error(`--worktree must be an existing directory: ${rawWorktree}`);
-    }
-  }
-
-  const primaryGitWt = gitWorktree ? path.resolve(expandTilde(gitWorktree)) : worktreeAbs;
-  let baseSha = '';
-  let branch = '';
-  if (!skipGit || gitWorktree || fs.existsSync(path.join(primaryGitWt, '.git'))) {
-    try {
-      baseSha = runGitSyncOrThrow(primaryGitWt, ['rev-parse', 'HEAD']);
-      branch = runGitSyncOrThrow(primaryGitWt, ['rev-parse', '--abbrev-ref', 'HEAD']);
-    } catch (err) {
-      if (!skipGit) {
-        fs.rmSync(jobDir, { recursive: true, force: true });
-        throw err;
+    } else {
+      worktreeAbs = path.resolve(expandTilde(rawWorktree));
+      if (!fs.existsSync(worktreeAbs) || !fs.statSync(worktreeAbs).isDirectory()) {
+        throw new Error(`--worktree must be an existing directory: ${rawWorktree}`);
       }
     }
+
+    const primaryGitWt = gitWorktree ? path.resolve(expandTilde(gitWorktree)) : worktreeAbs;
+    let baseSha = '';
+    let branch = '';
+    if (!skipGit || gitWorktree || fs.existsSync(path.join(primaryGitWt, '.git'))) {
+      try {
+        baseSha = runGitSyncOrThrow(primaryGitWt, ['rev-parse', 'HEAD']);
+        branch = runGitSyncOrThrow(primaryGitWt, ['rev-parse', '--abbrev-ref', 'HEAD']);
+      } catch (err) {
+        if (!skipGit) throw err;
+      }
+    }
+
+    const effectiveVerifyRetries =
+      verifyRetries !== null && verifyRetries !== undefined ? Number(verifyRetries) : verify ? 1 : 0;
+
+    const meta = {
+      job_id: jobId,
+      repo: repoAbs,
+      worktree: worktreeAbs,
+      primary_git_worktree: primaryGitWt,
+      branch,
+      base_sha: baseSha,
+      session_id: '',
+      return_to: 'wait',
+      runner,
+      model,
+      effort,
+      extra_dirs: resolvedExtraDirs,
+      skip_git_repo_check: Boolean(skipGit),
+      started_at: Date.now() / 1000,
+      timeout_sec: timeout !== null && timeout !== undefined ? Number(timeout) : null,
+      verify_command: verify || null,
+      verify_retries: effectiveVerifyRetries,
+      verify_timeout_sec: Number(verifyTimeout) || 600,
+      target: target || null,
+      token_file: tokenFile || null,
+    };
+
+    writeFileAtomicSecure(path.join(jobDir, 'prompt.txt'), promptText);
+    writeJSONSecure(path.join(jobDir, 'meta.json'), meta);
+    const digest = sha256Hex(Buffer.from(jobDir, 'utf8')).slice(0, 12);
+    regPath = path.join(regRoot, `${jobId}-${digest}.json`);
+    writeJSONSecure(regPath, {
+      job_id: jobId,
+      job_dir: jobDir,
+      started_at: meta.started_at,
+    });
+
+    // Spawn detached supervisor
+    const logPath = path.join(jobDir, 'supervisor.log');
+    const logFd = fs.openSync(logPath, 'a', 0o600);
+    let child;
+    try {
+      child = spawn(process.execPath, [SCRIPT_PATH, 'supervisor', jobDir], {
+        detached: true,
+        windowsHide: true,
+        stdio: ['ignore', logFd, logFd],
+        env: { ...process.env, ODDJOB_HOME: stateRoot },
+      });
+    } finally {
+      fs.closeSync(logFd);
+    }
+    writeFileAtomicSecure(path.join(jobDir, 'supervisor.pid'), `${child.pid}\n`);
+    child.unref();
+
+    const receipt = {
+      status: 'dispatched',
+      job_id: jobId,
+      runner,
+      executor: RUNNER_DISPLAY_NAMES[runner] || runner,
+      supervisor_pid: child.pid,
+      model,
+      effort,
+      worktree: worktreeAbs,
+      branch,
+      base_sha: baseSha,
+      job_dir: jobDir,
+      return_to: 'wait',
+    };
+    if (target) receipt.target = target;
+    if (autoWorktree) receipt.created_worktree = true;
+    return receipt;
+  } catch (err) {
+    if (regPath) {
+      try { fs.unlinkSync(regPath); } catch { /* ignore */ }
+    }
+    try { fs.rmSync(jobDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    if (createdAutoWorktree && autoWtPath) {
+      try { runGitSyncOrThrow(repoAbs, ['worktree', 'remove', '--force', autoWtPath]); } catch { /* ignore */ }
+      try { runGitSyncOrThrow(repoAbs, ['branch', '-D', `exp/${jobId}`]); } catch { /* ignore */ }
+      try { fs.rmSync(autoWtPath, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+    throw err;
   }
-
-  const effectiveVerifyRetries =
-    verifyRetries !== null && verifyRetries !== undefined ? Number(verifyRetries) : verify ? 1 : 0;
-
-  const meta = {
-    job_id: jobId,
-    repo: repoAbs,
-    worktree: worktreeAbs,
-    primary_git_worktree: primaryGitWt,
-    branch,
-    base_sha: baseSha,
-    session_id: '',
-    return_to: 'wait',
-    runner,
-    model,
-    effort,
-    extra_dirs: resolvedExtraDirs,
-    skip_git_repo_check: Boolean(skipGit),
-    started_at: Date.now() / 1000,
-    timeout_sec: timeout !== null && timeout !== undefined ? Number(timeout) : null,
-    verify_command: verify || null,
-    verify_retries: effectiveVerifyRetries,
-    verify_timeout_sec: Number(verifyTimeout) || 600,
-    target: target || null,
-    token_file: tokenFile || null,
-  };
-
-  writeFileAtomicSecure(path.join(jobDir, 'prompt.txt'), promptText);
-  writeJSONSecure(path.join(jobDir, 'meta.json'), meta);
-  const digest = sha256Hex(Buffer.from(jobDir, 'utf8')).slice(0, 12);
-  writeJSONSecure(path.join(regRoot, `${jobId}-${digest}.json`), {
-    job_id: jobId,
-    job_dir: jobDir,
-    started_at: meta.started_at,
-  });
-
-  // Spawn detached supervisor
-  const logPath = path.join(jobDir, 'supervisor.log');
-  const logFd = fs.openSync(logPath, 'a', 0o600);
-  const child = spawn(process.execPath, [SCRIPT_PATH, 'supervisor', jobDir], {
-    detached: true,
-    windowsHide: true,
-    stdio: ['ignore', logFd, logFd],
-    env: { ...process.env, ODDJOB_HOME: stateRoot },
-  });
-  writeFileAtomicSecure(path.join(jobDir, 'supervisor.pid'), `${child.pid}\n`);
-  child.unref();
-  fs.closeSync(logFd);
-
-  const receipt = {
-    status: 'dispatched',
-    job_id: jobId,
-    runner,
-    executor: RUNNER_DISPLAY_NAMES[runner] || runner,
-    supervisor_pid: child.pid,
-    model,
-    effort,
-    worktree: worktreeAbs,
-    branch,
-    base_sha: baseSha,
-    job_dir: jobDir,
-    return_to: 'wait',
-  };
-  if (target) receipt.target = target;
-  if (autoWorktree) receipt.created_worktree = true;
-  return receipt;
 }
 
 function spawnMonitored({
@@ -4431,13 +4478,28 @@ async function pollAndFinalizeRemote({
       }
     }
 
+    let pollWait = 20;
+    let reqTimeout = 35;
+    if (globalDeadlineMs !== null) {
+      const graceRemSec = (globalDeadlineMs + 30000 - Date.now()) / 1000;
+      if (graceRemSec <= 0) {
+        throw new Error(
+          `Remote job timed out and did not settle within grace period (cancel_confirmed=${remoteCancelConfirmed})`
+        );
+      }
+      if (Date.now() >= globalDeadlineMs) {
+        pollWait = Math.max(1, Math.min(20, Math.floor(graceRemSec)));
+        reqTimeout = Math.max(3, Math.min(35, graceRemSec + 2));
+      }
+    }
+
     try {
       const res = await targetRequest({
         target,
         method: 'GET',
         reqPath: `/v1/jobs/${encodeURIComponent(jobId)}`,
-        query: { wait: '20' },
-        timeoutSec: 35,
+        query: { wait: String(pollWait) },
+        timeoutSec: reqTimeout,
         preferTransport: currentTransport,
         stateRoot,
       });
@@ -4450,6 +4512,13 @@ async function pollAndFinalizeRemote({
           writeJSONSecure(phaseFile, { phase: obj.phase, updated_at: Date.now() / 1000 });
         }
         if (state !== 'running') {
+          if (globalDeadlineMs !== null && Date.now() >= globalDeadlineMs + 30000) {
+            const err = new Error(
+              `Remote job returned late after timeout grace period; refusing integration (cancel_confirmed=${remoteCancelConfirmed})`
+            );
+            err.terminal = true;
+            throw err;
+          }
           finalPayload = obj;
           break;
         }
@@ -4518,7 +4587,7 @@ async function pollAndFinalizeRemote({
   const baseSha = meta.base_sha || '';
   const expectedBranch = meta.branch || '';
   const skipGit = Boolean(meta.skip_git_repo_check);
-  const locallyCancelled = fs.existsSync(cancelFile);
+  let locallyCancelled = fs.existsSync(cancelFile);
   const remoteResult = (finalPayload.result && typeof finalPayload.result === 'object')
     ? { ...finalPayload.result }
     : {};
@@ -4540,8 +4609,11 @@ async function pollAndFinalizeRemote({
     }
     const localHead = await runGitOrThrow(worktree, ['rev-parse', 'HEAD'], 15000);
     const localBranch = await runGitOrThrow(worktree, ['rev-parse', '--abbrev-ref', 'HEAD'], 15000);
-    const localDirty = await runGitOrThrow(worktree, ['status', '--porcelain'], 15000);
-    if (expectedBranch && expectedBranch !== 'HEAD' && localBranch !== expectedBranch) {
+    const localDirty = await runGitOrThrow(worktree, ['status', '--porcelain', '--untracked-files=all'], 15000);
+    locallyCancelled = fs.existsSync(cancelFile);
+    if (locallyCancelled) {
+      // Skip merge if cancellation arrived during fetch/checks.
+    } else if (expectedBranch && localBranch !== expectedBranch) {
       integrationError = `Local worktree branch changed (expected ${expectedBranch}, found ${localBranch}); preserved changes.bundle and ${remoteRef}`;
     } else if (localHead !== baseSha) {
       integrationError = `Local worktree HEAD diverged (expected ${baseSha.slice(0, 8)}, found ${localHead.slice(0, 8)}); preserved changes.bundle and ${remoteRef}`;
@@ -4549,12 +4621,13 @@ async function pollAndFinalizeRemote({
       integrationError = `Local worktree has uncommitted changes; preserved changes.bundle and ${remoteRef} without overwriting local edits`;
     } else {
       try {
-        await runGitOrThrow(worktree, ['merge', '--ff-only', remoteHead], 30000);
+        await runGitOrThrow(worktree, ['merge', '--ff-only', '--no-overwrite-ignore', remoteHead], 30000);
       } catch (err) {
         integrationError = `Cannot fast-forward merge ${remoteHead.slice(0, 8)}: ${err ? err.message : err} (preserved changes.bundle and ${remoteRef})`;
       }
     }
   }
+  locallyCancelled = locallyCancelled || fs.existsSync(cancelFile);
 
   const localResult = {
     ...remoteResult,
@@ -4587,18 +4660,21 @@ async function pollAndFinalizeRemote({
   // Persist durable local result BEFORE requesting remote cleanup.
   writeJSONSecure(path.join(jobDir, 'result.json'), localResult);
 
-  // Clean up remote worktree after local result & verified artifacts are persisted on disk
-  try {
-    await targetRequest({
-      target,
-      method: 'DELETE',
-      reqPath: `/v1/jobs/${encodeURIComponent(jobId)}`,
-      timeoutSec: 20,
-      preferTransport: currentTransport,
-      stateRoot,
-    });
-  } catch {
-    // ignore cleanup failure
+  // Clean up remote worktree after local result & verified artifacts are persisted on disk,
+  // unless the worker requested retention (e.g. crashed supervisor without frozen artifacts).
+  if (!finalPayload.retain_remote) {
+    try {
+      await targetRequest({
+        target,
+        method: 'DELETE',
+        reqPath: `/v1/jobs/${encodeURIComponent(jobId)}`,
+        timeoutSec: 20,
+        preferTransport: currentTransport,
+        stateRoot,
+      });
+    } catch {
+      // ignore cleanup failure
+    }
   }
 }
 
