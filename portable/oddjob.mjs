@@ -743,8 +743,9 @@ export function normalizeArch(a = process.arch) {
 }
 
 export function ensureDirSecure(dir) {
+  const existed = fs.existsSync(dir);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  if (process.platform !== 'win32') {
+  if (!existed && process.platform !== 'win32') {
     try {
       fs.chmodSync(dir, 0o700);
     } catch {
@@ -805,16 +806,33 @@ export function stableStringify(value) {
 
 export function loadOrCreateIdentity(stateRoot = getStateRoot()) {
   const filePath = path.join(stateRoot, 'identity.json');
-  const existing = readJSONOrNull(filePath);
-  if (
-    existing &&
-    existing.version === 1 &&
-    typeof existing.device_id === 'string' &&
-    typeof existing.sign_priv === 'string' &&
-    typeof existing.sign_pub === 'string' &&
-    typeof existing.enc_priv === 'string' &&
-    typeof existing.enc_pub === 'string'
-  ) {
+  let rawText = null;
+  try {
+    rawText = fs.readFileSync(filePath, 'utf8');
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') {
+      throw new Error(`Failed to read identity.json at ${filePath}: ${err ? err.message : err}`);
+    }
+  }
+  if (rawText !== null) {
+    let existing;
+    try {
+      existing = JSON.parse(rawText);
+    } catch (err) {
+      throw new Error(`Corrupted identity.json (invalid JSON) at ${filePath}: ${err ? err.message : err}`);
+    }
+    if (
+      !existing ||
+      typeof existing !== 'object' ||
+      existing.version !== 1 ||
+      typeof existing.device_id !== 'string' ||
+      typeof existing.sign_priv !== 'string' ||
+      typeof existing.sign_pub !== 'string' ||
+      typeof existing.enc_priv !== 'string' ||
+      typeof existing.enc_pub !== 'string'
+    ) {
+      throw new Error(`Corrupted or unsupported identity.json schema at ${filePath}`);
+    }
     const computed = deriveDeviceId(b64uDecode(existing.sign_pub));
     if (computed !== existing.device_id) {
       throw new Error(`Corrupted identity.json: device_id mismatch at ${filePath}`);
@@ -1068,14 +1086,26 @@ export function isPidAlive(pid) {
 
 export async function terminateSubtree(pid, { platform = process.platform } = {}) {
   const plan = buildKillSubtreePlan(pid, { platform });
-  if (plan.kind === 'noop') return;
+  if (plan.kind === 'noop') return true;
   if (plan.kind === 'taskkill') {
+    let res = null;
     try {
-      spawnSync(plan.command, plan.args, { stdio: 'ignore', windowsHide: true, timeout: 10000 });
+      res = spawnSync(plan.command, plan.args, { stdio: 'ignore', windowsHide: true, timeout: 10000 });
     } catch {
-      // ignore
+      res = { error: new Error('taskkill failed'), status: -1 };
     }
-    return;
+    if ((res && (res.error || res.status !== 0)) && isPidAlive(plan.pid)) {
+      try {
+        process.kill(plan.pid, 'SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+    for (let i = 0; i < 10; i++) {
+      if (!isPidAlive(plan.pid)) return true;
+      await sleep(50);
+    }
+    return !isPidAlive(plan.pid);
   }
   try {
     process.kill(plan.pgid, 'SIGTERM');
@@ -1083,7 +1113,7 @@ export async function terminateSubtree(pid, { platform = process.platform } = {}
     try {
       process.kill(plan.pid, 'SIGTERM');
     } catch {
-      return;
+      return !isPidAlive(plan.pid);
     }
   }
   for (let i = 0; i < 16; i++) {
@@ -1094,7 +1124,7 @@ export async function terminateSubtree(pid, { platform = process.platform } = {}
     } catch (err) {
       groupAlive = err && err.code === 'EPERM';
     }
-    if (!groupAlive && !isPidAlive(plan.pid)) return;
+    if (!groupAlive && !isPidAlive(plan.pid)) return true;
     await sleep(50);
   }
   try {
@@ -1107,6 +1137,11 @@ export async function terminateSubtree(pid, { platform = process.platform } = {}
   } catch {
     // ignore
   }
+  for (let i = 0; i < 6; i++) {
+    if (!isPidAlive(plan.pid)) return true;
+    await sleep(50);
+  }
+  return !isPidAlive(plan.pid);
 }
 
 export function stripParentSessionEnv(
@@ -1236,7 +1271,8 @@ export function buildRunnerArgs(
       if (isRepair) args.push('--continue');
       args.push(...model);
       if (meta.effort) args.push('--effort', meta.effort);
-      args.push('--dangerously-skip-permissions', '--output-format', 'text', ...extra, '-p', promptText);
+      args.push('--dangerously-skip-permissions', '--output-format', 'text', ...extra, '-p');
+      stdinPath = promptFile;
       break;
     }
     case 'dsh': {
@@ -1388,7 +1424,7 @@ WantedBy=default.target
   }
   if (platform === 'win32') {
     const taskName = 'OddjobWorker';
-    const tr = `"${nodePath}" "${scriptPath}" worker-serve`;
+    const tr = `"${nodePath}" "${scriptPath}" worker-serve --state-root "${stateRoot}"`;
     return {
       kind: 'schtasks',
       taskName,
@@ -1413,6 +1449,10 @@ export function httpRequest(
   { method = 'GET', headers = {}, body = null, timeoutMs = 30000, signal = null } = {}
 ) {
   return new Promise((resolve, reject) => {
+    if (signal && signal.aborted) {
+      reject(new Error('HTTP request aborted'));
+      return;
+    }
     let parsed;
     try {
       parsed = new URL(urlStr);
@@ -1433,6 +1473,8 @@ export function httpRequest(
     }
 
     let settled = false;
+    let timer = null;
+    let onAbort = null;
     const finish = (err, val) => {
       if (settled) return;
       settled = true;
@@ -1445,7 +1487,7 @@ export function httpRequest(
     const req = mod.request(
       {
         protocol: parsed.protocol,
-        hostname: parsed.hostname,
+        hostname: parsed.hostname.replace(/^\[|\]$/g, ''),
         port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
         path: parsed.pathname + parsed.search,
         method,
@@ -1470,11 +1512,13 @@ export function httpRequest(
       }
     );
 
-    const timer = setTimeout(() => {
+    req.on('error', (err) => finish(err));
+
+    timer = setTimeout(() => {
       req.destroy(new Error(`HTTP timeout (${timeoutMs}ms): ${method} ${urlStr}`));
     }, timeoutMs);
 
-    const onAbort = () => {
+    onAbort = () => {
       req.destroy(new Error('HTTP request aborted'));
     };
     if (signal) {
@@ -1485,7 +1529,6 @@ export function httpRequest(
       signal.addEventListener('abort', onAbort, { once: true });
     }
 
-    req.on('error', (err) => finish(err));
     if (bodyBuf !== null && bodyBuf.length > 0) {
       req.write(bodyBuf);
     }
@@ -2050,13 +2093,14 @@ function findGitExecutable() {
   return findExecutable('git') || 'git';
 }
 
-function runGitAsync(cwd, args, timeoutMs = 120000) {
+function runGitAsync(cwd, args, timeoutMs = 120000, { env = null, rawStdout = false } = {}) {
   return new Promise((resolve, reject) => {
     const gitExe = findGitExecutable();
     const fullArgs = cwd ? ['-C', cwd, ...args] : args;
     const child = spawn(gitExe, fullArgs, {
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
+      ...(env ? { env } : {}),
     });
     const outChunks = [];
     const errChunks = [];
@@ -2073,7 +2117,8 @@ function runGitAsync(cwd, args, timeoutMs = 120000) {
     });
     child.on('close', (code) => {
       clearTimeout(timer);
-      const stdout = Buffer.concat(outChunks).toString('utf8');
+      const outBuf = Buffer.concat(outChunks);
+      const stdout = rawStdout ? outBuf : outBuf.toString('utf8');
       const stderr = Buffer.concat(errChunks).toString('utf8');
       if (killed) {
         reject(new Error(`git ${args[0] || ''} timed out after ${timeoutMs}ms`));
@@ -2260,6 +2305,16 @@ export class WorkerEngine {
       return { status: 400, body: { ok: false, error: 'empty prompt' } };
     }
 
+    const runner = spec.runner || 'codex';
+    try {
+      validateRunner(runner, spec.model || '', spec.effort || '', []);
+    } catch (err) {
+      return { status: 400, body: { ok: false, error: err.message } };
+    }
+    if (!findExecutable(runner)) {
+      return { status: 400, body: { ok: false, error: `Runner executable not found: ${runner}` } };
+    }
+
     const specDigest = typeof spec.spec_digest === 'string' ? spec.spec_digest : '';
     const specFile = path.join(this.specsDir, `${jobId}.json`);
     const baseSha = typeof spec.base_sha === 'string' ? spec.base_sha : '';
@@ -2280,6 +2335,8 @@ export class WorkerEngine {
         };
       }
 
+      let createdGitWorktree = false;
+      let createdWorktreeDir = false;
       try {
         if (!skipGit && baseSha) {
           if (!fs.existsSync(bare)) {
@@ -2295,8 +2352,10 @@ export class WorkerEngine {
               throw new Error(`worktree add failed: ${addRes.stderr}`);
             }
           });
+          createdGitWorktree = true;
         } else {
           ensureDirSecure(wt);
+          createdWorktreeDir = true;
         }
 
         const promptFile = path.join(this.root, `prompt-${jobId}.txt`);
@@ -2316,7 +2375,7 @@ export class WorkerEngine {
             repo: !skipGit && baseSha ? bare : wt,
             worktree: wt,
             promptFile,
-            runner: spec.runner || 'codex',
+            runner,
             model: spec.model || '',
             effort: spec.effort || '',
             timeout: spec.timeout_sec !== undefined ? Number(spec.timeout_sec) : null,
@@ -2338,6 +2397,23 @@ export class WorkerEngine {
           }
         }
       } catch (err) {
+        if (createdGitWorktree && fs.existsSync(bare)) {
+          try {
+            await this.lock.withLock(`repo:${repoKey}`, async () => {
+              await runGitAsync(bare, ['worktree', 'remove', '--force', wt], 30000);
+              await runGitAsync(bare, ['branch', '-D', `exp/${jobId}`], 15000);
+            });
+          } catch {
+            // ignore rollback error
+          }
+        }
+        if (createdWorktreeDir || createdGitWorktree) {
+          try {
+            fs.rmSync(wt, { recursive: true, force: true });
+          } catch {
+            // ignore
+          }
+        }
         try {
           fs.unlinkSync(specFile);
         } catch {
@@ -2364,20 +2440,53 @@ export class WorkerEngine {
 
       if (!skipGit && baseSha && wt && fs.existsSync(wt)) {
         const headRes = await runGitAsync(wt, ['rev-parse', 'HEAD'], 15000);
+        if (headRes.exitCode !== 0) {
+          throw new Error(`git rev-parse HEAD failed: ${headRes.stderr}`);
+        }
         const headSha = headRes.stdout.trim();
-        if (headRes.exitCode === 0 && headSha && headSha !== baseSha) {
+        if (headSha && headSha !== baseSha) {
           const bundlePath = path.join(runDir, 'changes.bundle');
-          await runGitAsync(wt, ['bundle', 'create', bundlePath, `${baseSha}..HEAD`], 60000);
-          const diffRes = await runGitAsync(wt, ['diff', '--binary', `${baseSha}..HEAD`], 60000);
-          if (diffRes.exitCode === 0 && diffRes.stdout) {
+          const bundleRes = await runGitAsync(wt, ['bundle', 'create', bundlePath, `${baseSha}..HEAD`], 60000);
+          if (bundleRes.exitCode !== 0 || !fs.existsSync(bundlePath) || fs.statSync(bundlePath).size === 0) {
+            try { fs.unlinkSync(bundlePath); } catch { /* ignore */ }
+            throw new Error(`git bundle create failed: ${bundleRes.stderr}`);
+          }
+          const verifyRes = await runGitAsync(wt, ['bundle', 'verify', bundlePath], 30000);
+          if (verifyRes.exitCode !== 0) {
+            try { fs.unlinkSync(bundlePath); } catch { /* ignore */ }
+            throw new Error(`git bundle verify failed: ${verifyRes.stderr}`);
+          }
+          const diffRes = await runGitAsync(wt, ['diff', '--binary', `${baseSha}..HEAD`], 60000, { rawStdout: true });
+          if (diffRes.exitCode === 0 && diffRes.stdout.length > 0) {
             writeFileAtomicSecure(path.join(runDir, 'changes.diff'), diffRes.stdout);
           }
         }
         const stRes = await runGitAsync(wt, ['status', '--porcelain'], 15000);
-        if (stRes.exitCode === 0 && stRes.stdout.trim()) {
-          const dirtyDiff = await runGitAsync(wt, ['diff', '--binary', 'HEAD'], 30000);
-          if (dirtyDiff.exitCode === 0 && dirtyDiff.stdout) {
+        if (stRes.exitCode !== 0) {
+          throw new Error(`git status failed: ${stRes.stderr}`);
+        }
+        if (stRes.stdout.trim()) {
+          const tmpIndex = path.join(runDir, `.tmp-index-${crypto.randomUUID()}`);
+          const gitEnv = { ...process.env, GIT_INDEX_FILE: tmpIndex };
+          try {
+            const rtRes = await runGitAsync(wt, ['read-tree', 'HEAD'], 30000, { env: gitEnv });
+            if (rtRes.exitCode !== 0) {
+              throw new Error(`git read-tree HEAD failed: ${rtRes.stderr}`);
+            }
+            const addRes = await runGitAsync(wt, ['add', '-A'], 30000, { env: gitEnv });
+            if (addRes.exitCode !== 0) {
+              throw new Error(`git add -A failed: ${addRes.stderr}`);
+            }
+            const dirtyDiff = await runGitAsync(wt, ['diff', '--cached', '--binary', 'HEAD'], 30000, {
+              env: gitEnv,
+              rawStdout: true,
+            });
+            if (dirtyDiff.exitCode !== 0 || dirtyDiff.stdout.length === 0) {
+              throw new Error(`Failed to export uncommitted changes (including untracked files): ${dirtyDiff.stderr}`);
+            }
             writeFileAtomicSecure(path.join(runDir, 'uncommitted.patch'), dirtyDiff.stdout);
+          } finally {
+            try { fs.unlinkSync(tmpIndex); } catch { /* ignore */ }
           }
         }
       }
@@ -2543,9 +2652,17 @@ export class WorkerEngine {
         return jsonResp(200, this.handlePing());
       }
 
-      const segs = cleanPath.split('/').filter(Boolean);
+      const rawSegs = cleanPath.split('/').filter(Boolean);
+      const segs = [];
+      for (const s of rawSegs) {
+        try {
+          segs.push(decodeURIComponent(s));
+        } catch {
+          return jsonResp(400, { ok: false, error: 'invalid percent encoding in path' });
+        }
+      }
       if (segs.length === 4 && segs[0] === 'v1' && segs[1] === 'repos') {
-        const repoKey = decodeURIComponent(segs[2]);
+        const repoKey = segs[2];
         if (m === 'POST' && segs[3] === 'has-commit') {
           let obj = {};
           try {
@@ -2574,7 +2691,7 @@ export class WorkerEngine {
       }
 
       if (segs.length === 3 && segs[0] === 'v1' && segs[1] === 'jobs') {
-        const jobId = decodeURIComponent(segs[2]);
+        const jobId = segs[2];
         if (m === 'GET') {
           const waitSec = Number(queryObj.wait) || 0;
           const r = await this.handleStatus(jobId, waitSec);
@@ -2587,14 +2704,14 @@ export class WorkerEngine {
       }
 
       if (segs.length === 4 && segs[0] === 'v1' && segs[1] === 'jobs' && segs[3] === 'cancel' && m === 'POST') {
-        const jobId = decodeURIComponent(segs[2]);
+        const jobId = segs[2];
         const r = await this.handleCancel(jobId);
         return jsonResp(r.status, r.body);
       }
 
       if (segs.length === 5 && segs[0] === 'v1' && segs[1] === 'jobs' && segs[3] === 'artifacts' && m === 'GET') {
-        const jobId = decodeURIComponent(segs[2]);
-        const name = decodeURIComponent(segs[4]);
+        const jobId = segs[2];
+        const name = segs[4];
         const r = this.handleArtifact(jobId, name);
         if (r.status === 200 && r.data) {
           return {
@@ -2632,9 +2749,12 @@ function handleLocalPairSlotHTTP(req, res, pathname, stateRoot) {
 
   (async () => {
     try {
-      const now = Date.now();
+      const nowSec = Date.now() / 1000;
       const offer = readJSONOrNull(offerFile);
-      if (!offer || (offer.expires_at && offer.expires_at <= now)) {
+      const expSec = offer && typeof offer.expires_at === 'number'
+        ? (offer.expires_at > 1e11 ? offer.expires_at / 1000 : offer.expires_at)
+        : 0;
+      if (!offer || (expSec && expSec <= nowSec)) {
         sendJSON(res, 404, { ok: false, error: 'slot not found' });
         return;
       }
@@ -2661,7 +2781,7 @@ function handleLocalPairSlotHTTP(req, res, pathname, stateRoot) {
         }
         writeJSONSecure(acceptFile, {
           sealed_accept: parsed.sealed_accept,
-          received_at: now,
+          received_at: nowSec,
         });
         sendJSON(res, 200, { ok: true, slot_id: slotId });
         return;
@@ -2963,10 +3083,18 @@ async function runWorkerPair({
 
   // Start temporary private HTTP listener if needed (no relay, or explicit --bind != none)
   let tempServer = null;
-  let resolvedLanUrls = lanUrls.map(normalizeBaseUrl).filter(Boolean);
+  const shouldOmitLan = lanUrls.length === 1 && String(lanUrls[0]).trim().toLowerCase() === 'none';
+  let resolvedLanUrls = shouldOmitLan ? [] : lanUrls.map(normalizeBaseUrl).filter(Boolean);
   const parsedBind = parseBind(effectiveBind, { allowPublic: false });
+  const deriveLanUrls = (port) => {
+    if (parsedBind.privateOnlyAllInterfaces) {
+      return discoverPrivateIPv4s().map((ip) => `http://${ip}:${port}`);
+    }
+    const h = parsedBind.host.includes(':') ? `[${parsedBind.host}]` : parsedBind.host;
+    return [`http://${h}:${port}`];
+  };
 
-  if (!parsedBind.none && (!effectiveRelay || bindExplicit)) {
+  if (!parsedBind.none && !shouldOmitLan && (!effectiveRelay || bindExplicit)) {
     const srv = http.createServer((req, res) => {
       const peerIP = req.socket && req.socket.remoteAddress ? req.socket.remoteAddress : '';
       if (!isAllowedIP(peerIP)) {
@@ -2995,32 +3123,20 @@ async function runWorkerPair({
       const addr = srv.address();
       const actualPort = typeof addr === 'object' && addr ? addr.port : parsedBind.port;
       if (resolvedLanUrls.length === 0) {
-        if (parsedBind.privateOnlyAllInterfaces) {
-          resolvedLanUrls = discoverPrivateIPv4s().map((ip) => `http://${ip}:${actualPort}`);
-        } else {
-          const h = parsedBind.host.includes(':') ? `[${parsedBind.host}]` : parsedBind.host;
-          resolvedLanUrls = [`http://${h}:${actualPort}`];
-        }
+        resolvedLanUrls = deriveLanUrls(actualPort);
       }
     } catch (err) {
       if (err && err.code === 'EADDRINUSE') {
         // Assume worker-serve is already listening on this port and serving pair_slots/
         if (resolvedLanUrls.length === 0 && parsedBind.port > 0) {
-          if (parsedBind.privateOnlyAllInterfaces) {
-            resolvedLanUrls = discoverPrivateIPv4s().map((ip) => `http://${ip}:${parsedBind.port}`);
-          } else {
-            const h = parsedBind.host.includes(':') ? `[${parsedBind.host}]` : parsedBind.host;
-            resolvedLanUrls = [`http://${h}:${parsedBind.port}`];
-          }
+          resolvedLanUrls = deriveLanUrls(parsedBind.port);
         }
       } else {
         throw err;
       }
     }
-  } else if (!parsedBind.none && resolvedLanUrls.length === 0 && !effectiveRelay) {
-    if (parsedBind.port > 0) {
-      resolvedLanUrls = discoverPrivateIPv4s().map((ip) => `http://${ip}:${parsedBind.port}`);
-    }
+  } else if (!parsedBind.none && !shouldOmitLan && resolvedLanUrls.length === 0 && parsedBind.port > 0) {
+    resolvedLanUrls = deriveLanUrls(parsedBind.port);
   }
 
   const offerObj = {
@@ -3044,7 +3160,7 @@ async function runWorkerPair({
   const acceptFile = path.join(slotsDir, `${slotId}.accept.json`);
   writeJSONSecure(offerFile, {
     sealed_offer: sealedOffer,
-    expires_at: expiresAt,
+    expires_at: Math.floor(expiresAt / 1000),
   });
 
   if (effectiveRelay) {
@@ -3675,6 +3791,26 @@ function resolveJobDir(target, stateRoot = getStateRoot()) {
   if (fs.existsSync(path.join(candidate, 'meta.json'))) {
     return candidate;
   }
+  const regDir = getRegistryDir(stateRoot);
+  const matches = [];
+  const seen = new Set();
+  if (fs.existsSync(regDir)) {
+    for (const file of fs.readdirSync(regDir)) {
+      if (!file.endsWith('.json')) continue;
+      const rec = readJSONOrNull(path.join(regDir, file));
+      if (!rec || rec.job_id !== target || typeof rec.job_dir !== 'string' || !rec.job_dir) continue;
+      const resolvedDir = path.resolve(rec.job_dir);
+      if (!fs.existsSync(path.join(resolvedDir, 'meta.json'))) continue;
+      if (!seen.has(resolvedDir)) {
+        seen.add(resolvedDir);
+        matches.push(resolvedDir);
+      }
+    }
+  }
+  if (matches.length === 1) return matches[0];
+  if (matches.length > 1) {
+    throw new Error(`Ambiguous job ID ${target} matches multiple job directories; pass the full JOB_DIR`);
+  }
   throw new Error(`Job not found: ${target}`);
 }
 
@@ -3735,7 +3871,11 @@ function launchJob(opts, { stateRoot = getStateRoot() } = {}) {
 
   const runsRoot = jobsDir ? path.resolve(expandTilde(jobsDir)) : getDefaultRunsDir(stateRoot);
   const regRoot = getRegistryDir(stateRoot);
-  ensureDirSecure(runsRoot);
+  if (jobsDir) {
+    fs.mkdirSync(runsRoot, { recursive: true });
+  } else {
+    ensureDirSecure(runsRoot);
+  }
   ensureDirSecure(regRoot);
 
   const jobDir = path.join(runsRoot, jobId);
@@ -3749,7 +3889,7 @@ function launchJob(opts, { stateRoot = getStateRoot() } = {}) {
   let worktreeAbs;
   if (autoWtPath) {
     try {
-      ensureDirSecure(path.dirname(autoWtPath));
+      fs.mkdirSync(path.dirname(autoWtPath), { recursive: true });
       runGitSyncOrThrow(repoAbs, ['worktree', 'add', autoWtPath, '-b', `exp/${jobId}`]);
       worktreeAbs = fs.realpathSync(autoWtPath);
     } catch (err) {
@@ -3894,13 +4034,15 @@ function spawnMonitored({
       if (finished || cancelling) return;
       if (cancelFile && fs.existsSync(cancelFile)) {
         cancelling = true;
-        await terminateSubtree(child.pid);
+        const dead = await terminateSubtree(child.pid);
+        if (!dead && !finished) cancelling = false;
         return;
       }
       if (deadlineMs !== null && Date.now() >= deadlineMs) {
         timedOut = true;
         cancelling = true;
-        await terminateSubtree(child.pid);
+        const dead = await terminateSubtree(child.pid);
+        if (!dead && !finished) cancelling = false;
       }
     }, 50);
 
@@ -4244,38 +4386,49 @@ async function pollAndFinalizeRemote({
   let backoffMs = 1000;
   let finalPayload = null;
   let currentTransport = preferTransport;
+  let remoteCancelConfirmed = false;
+  let lastCancelAttemptMs = 0;
+  let timedOutRecorded = false;
+
+  const attemptRemoteCancel = async () => {
+    const now = Date.now();
+    if (now - lastCancelAttemptMs < 5000) return;
+    lastCancelAttemptMs = now;
+    try {
+      const cRes = await targetRequest({
+        target,
+        method: 'POST',
+        reqPath: `/v1/jobs/${encodeURIComponent(jobId)}/cancel`,
+        timeoutSec: 15,
+        preferTransport: currentTransport,
+        stateRoot,
+      });
+      if (cRes.status === 200) remoteCancelConfirmed = true;
+    } catch {
+      // ignore
+    }
+  };
 
   while (true) {
     if (fs.existsSync(cancelFile)) {
-      try {
-        await targetRequest({
-          target,
-          method: 'POST',
-          reqPath: `/v1/jobs/${encodeURIComponent(jobId)}/cancel`,
-          timeoutSec: 15,
-          preferTransport: currentTransport,
-          stateRoot,
-        });
-      } catch {
-        // ignore
-      }
+      await attemptRemoteCancel();
     }
-    if (globalDeadlineMs !== null && Date.now() >= globalDeadlineMs) {
-      try {
-        await targetRequest({
-          target,
-          method: 'POST',
-          reqPath: `/v1/jobs/${encodeURIComponent(jobId)}/cancel`,
-          timeoutSec: 15,
-          preferTransport: currentTransport,
-          stateRoot,
-        });
-      } catch {
-        // ignore
+    if (globalDeadlineMs !== null) {
+      const now = Date.now();
+      if (now >= globalDeadlineMs) {
+        if (!timedOutRecorded) {
+          timedOutRecorded = true;
+          writeJSONSecure(path.join(jobDir, 'timed_out.json'), {
+            timed_out_at: now / 1000,
+          });
+        }
+        await attemptRemoteCancel();
+        if (now >= globalDeadlineMs + 30000) {
+          throw new Error(
+            `Remote job timed out and did not settle within grace period (cancel_confirmed=${remoteCancelConfirmed})`
+          );
+        }
       }
-      writeJSONSecure(path.join(jobDir, 'timed_out.json'), {
-        timed_out_at: Date.now() / 1000,
-      });
     }
 
     try {
@@ -4301,14 +4454,27 @@ async function pollAndFinalizeRemote({
           break;
         }
       } else if (res.status === 404) {
-        throw new Error(`Remote job not found: ${jobId}`);
+        try { fs.unlinkSync(phaseFile); } catch { /* ignore */ }
+        const err = new Error(`Remote job not found: ${jobId}`);
+        err.terminal = true;
+        throw err;
       } else {
+        if (globalDeadlineMs !== null && Date.now() >= globalDeadlineMs + 30000) {
+          const err = new Error(
+            `Remote job timed out with HTTP ${res.status} (cancel_confirmed=${remoteCancelConfirmed})`
+          );
+          err.terminal = true;
+          throw err;
+        }
         await sleep(backoffMs);
         backoffMs = Math.min(backoffMs * 2, 10000);
       }
     } catch (err) {
+      if (err && err.terminal) throw err;
       if (globalDeadlineMs !== null && Date.now() >= globalDeadlineMs + 30000) {
-        throw err;
+        throw new Error(
+          `Remote job timed out (cancel_confirmed=${remoteCancelConfirmed}): ${err ? err.message : err}`
+        );
       }
       // Reset preferred transport on failure so next iteration can failover LAN <-> relay
       currentTransport = null;
@@ -4350,22 +4516,51 @@ async function pollAndFinalizeRemote({
 
   const worktree = meta.primary_git_worktree || meta.worktree || '';
   const baseSha = meta.base_sha || '';
+  const expectedBranch = meta.branch || '';
+  const skipGit = Boolean(meta.skip_git_repo_check);
+  const locallyCancelled = fs.existsSync(cancelFile);
   const remoteResult = (finalPayload.result && typeof finalPayload.result === 'object')
     ? { ...finalPayload.result }
     : {};
   const remoteHead = remoteResult.head_sha || '';
   const bundlePath = path.join(jobDir, 'changes.bundle');
 
-  if (worktree && baseSha && remoteHead && remoteHead !== baseSha && fs.existsSync(bundlePath)) {
-    await runGitOrThrow(worktree, ['fetch', '-f', bundlePath, `HEAD:refs/oddjob-remote/${jobId}`], 60000);
-    await runGitOrThrow(worktree, ['reset', '--hard', remoteHead], 30000);
+  let integrationError = null;
+  if (!skipGit && !locallyCancelled && worktree && baseSha && remoteHead && remoteHead !== baseSha) {
+    if (!fs.existsSync(bundlePath)) {
+      throw new Error(
+        `Remote job advanced HEAD to ${remoteHead.slice(0, 8)} but changes.bundle is missing; remote worktree retained`
+      );
+    }
+    const remoteRef = `refs/oddjob-remote/${jobId}`;
+    await runGitOrThrow(worktree, ['fetch', '-f', bundlePath, `HEAD:${remoteRef}`], 60000);
+    const fetchedSha = await runGitOrThrow(worktree, ['rev-parse', remoteRef], 15000);
+    if (fetchedSha !== remoteHead) {
+      throw new Error(`Remote bundle HEAD mismatch: expected ${remoteHead.slice(0, 8)}, got ${fetchedSha.slice(0, 8)}`);
+    }
+    const localHead = await runGitOrThrow(worktree, ['rev-parse', 'HEAD'], 15000);
+    const localBranch = await runGitOrThrow(worktree, ['rev-parse', '--abbrev-ref', 'HEAD'], 15000);
+    const localDirty = await runGitOrThrow(worktree, ['status', '--porcelain'], 15000);
+    if (expectedBranch && expectedBranch !== 'HEAD' && localBranch !== expectedBranch) {
+      integrationError = `Local worktree branch changed (expected ${expectedBranch}, found ${localBranch}); preserved changes.bundle and ${remoteRef}`;
+    } else if (localHead !== baseSha) {
+      integrationError = `Local worktree HEAD diverged (expected ${baseSha.slice(0, 8)}, found ${localHead.slice(0, 8)}); preserved changes.bundle and ${remoteRef}`;
+    } else if (localDirty) {
+      integrationError = `Local worktree has uncommitted changes; preserved changes.bundle and ${remoteRef} without overwriting local edits`;
+    } else {
+      try {
+        await runGitOrThrow(worktree, ['merge', '--ff-only', remoteHead], 30000);
+      } catch (err) {
+        integrationError = `Cannot fast-forward merge ${remoteHead.slice(0, 8)}: ${err ? err.message : err} (preserved changes.bundle and ${remoteRef})`;
+      }
+    }
   }
 
   const localResult = {
     ...remoteResult,
     job_id: jobId,
     base_sha: baseSha,
-    branch: meta.branch || '',
+    branch: expectedBranch,
     worktree: meta.worktree || '',
     target: target.name || target.url || target.device_id || '',
   };
@@ -4379,12 +4574,20 @@ async function pollAndFinalizeRemote({
   if (fs.existsSync(path.join(jobDir, 'uncommitted.patch'))) {
     localResult.uncommitted_patch = path.join(jobDir, 'uncommitted.patch');
   }
-  if (fs.existsSync(cancelFile)) {
+  if (integrationError) {
+    localResult.integration_conflict = true;
+    localResult.error = integrationError;
+    localResult.exit_code = 1;
+  }
+  if (locallyCancelled) {
     localResult.cancelled = true;
     localResult.exit_code = 130;
   }
 
-  // Clean up remote worktree after local artifacts are verified on disk
+  // Persist durable local result BEFORE requesting remote cleanup.
+  writeJSONSecure(path.join(jobDir, 'result.json'), localResult);
+
+  // Clean up remote worktree after local result & verified artifacts are persisted on disk
   try {
     await targetRequest({
       target,
@@ -4397,8 +4600,6 @@ async function pollAndFinalizeRemote({
   } catch {
     // ignore cleanup failure
   }
-
-  writeJSONSecure(path.join(jobDir, 'result.json'), localResult);
 }
 
 async function superviseRemote(jobDir, meta, stateRoot = getStateRoot()) {
@@ -4653,10 +4854,12 @@ async function cancelJob(targetRef, { stateRoot = getStateRoot() } = {}) {
     }
   }
 
+  let childPid = 0;
   for (let i = 0; i < 10; i++) {
     try {
       const pid = Number(fs.readFileSync(path.join(jobDir, 'codex.pid'), 'utf8').trim());
       if (pid > 1) {
+        childPid = pid;
         await terminateSubtree(pid);
         break;
       }
@@ -4672,8 +4875,14 @@ async function cancelJob(targetRef, { stateRoot = getStateRoot() } = {}) {
   })();
   const deadline = Date.now() + 15000;
   while (!fs.existsSync(path.join(jobDir, 'result.json')) && Date.now() < deadline) {
-    if (!isPidAlive(supPidRaw)) break;
+    if (childPid > 1 && isPidAlive(childPid)) {
+      await terminateSubtree(childPid);
+    }
+    if (!isPidAlive(supPidRaw) && !(childPid > 1 && isPidAlive(childPid))) break;
     await sleep(100);
+  }
+  if (!fs.existsSync(path.join(jobDir, 'result.json')) && (isPidAlive(supPidRaw) || (childPid > 1 && isPidAlive(childPid)))) {
+    throw new Error(`Failed to confirm termination of job ${id}`);
   }
   return { state: 'cancelled', job_id: id, job_dir: jobDir };
 }
@@ -4878,7 +5087,7 @@ function runWorkerInstall({
 
   if (!effectiveDryRun) {
     if (spec.kind === 'launchd') {
-      ensureDirSecure(path.dirname(spec.servicePath));
+      fs.mkdirSync(path.dirname(spec.servicePath), { recursive: true });
       fs.writeFileSync(spec.servicePath, spec.content, { mode: 0o644 });
       spawnSync('launchctl', ['unload', spec.servicePath], { stdio: 'ignore' });
       const res = spawnSync('launchctl', ['load', '-w', spec.servicePath], { encoding: 'utf8' });
@@ -4886,7 +5095,7 @@ function runWorkerInstall({
         throw new Error(`launchctl load failed: ${(res.stderr || '').trim()}`);
       }
     } else if (spec.kind === 'systemd') {
-      ensureDirSecure(path.dirname(spec.servicePath));
+      fs.mkdirSync(path.dirname(spec.servicePath), { recursive: true });
       fs.writeFileSync(spec.servicePath, spec.content, { mode: 0o644 });
       spawnSync('systemctl', ['--user', 'daemon-reload'], { stdio: 'ignore' });
       const res = spawnSync('systemctl', ['--user', 'enable', '--now', spec.unitName], {
@@ -5174,14 +5383,21 @@ async function main() {
 
   if (cmd === 'worker-serve') {
     const { opts } = parseFlags(args.slice(1), {
-      valueFlags: ['--bind', '--relay', '--token-file', '--root', '--slots'],
+      valueFlags: ['--bind', '--relay', '--token-file', '--root', '--slots', '--state-root'],
     });
+    const resolvedStateRoot = opts['--state-root']
+      ? path.resolve(expandTilde(opts['--state-root']))
+      : getStateRoot();
+    if (opts['--state-root']) {
+      process.env.ODDJOB_HOME = resolvedStateRoot;
+    }
     const ws = await startWorkerServer({
       bind: opts['--bind'] !== undefined ? opts['--bind'] : null,
       relay: opts['--relay'] !== undefined ? opts['--relay'] : null,
       tokenFile: opts['--token-file'] || null,
       root: opts['--root'] || null,
       slots: opts['--slots'] !== undefined ? Number(opts['--slots']) : null,
+      stateRoot: resolvedStateRoot,
     });
     const shutdown = async () => {
       await ws.close();

@@ -1538,6 +1538,17 @@ public final class OddjobCollector: @unchecked Sendable {
         timeout: TimeInterval,
         environment: [String: String]? = nil
     ) -> (exitCode: Int32, stdout: String, stderr: String) {
+        let res = runCommandData(executable: executable, args: args, cwd: cwd, timeout: timeout, environment: environment)
+        return (res.exitCode, String(decoding: res.stdout, as: UTF8.self), res.stderr)
+    }
+
+    public static func runCommandData(
+        executable: String,
+        args: [String],
+        cwd: String?,
+        timeout: TimeInterval,
+        environment: [String: String]? = nil
+    ) -> (exitCode: Int32, stdout: Data, stderr: String) {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = args
@@ -1556,16 +1567,15 @@ public final class OddjobCollector: @unchecked Sendable {
             try proc.run()
         } catch {
             finished.leave()
-            return (-1, "", error.localizedDescription)
+            return (-1, Data(), error.localizedDescription)
         }
 
         // Read both pipes while the child runs. Waiting for exit first blocks ps on a full pipe.
         let streams = [outPipe, errPipe].map { pipe in
-            let output = OSAllocatedUnfairLock(initialState: Result<String, Error>.success(""))
+            let output = OSAllocatedUnfairLock(initialState: Result<Data, Error>.success(Data()))
             DispatchQueue.global().async(group: finished) {
                 let result = Result {
-                    let data = try pipe.fileHandleForReading.readToEnd() ?? Data()
-                    return String(decoding: data, as: UTF8.self)
+                    try pipe.fileHandleForReading.readToEnd() ?? Data()
                 }
                 output.withLock { $0 = result }
             }
@@ -1573,13 +1583,13 @@ public final class OddjobCollector: @unchecked Sendable {
         }
         guard finished.wait(timeout: .now() + timeout) == .success else {
             if proc.isRunning { proc.terminate() }
-            return (-2, "", "timeout")
+            return (-2, Data(), "timeout")
         }
         do {
             let output = try streams.map { try $0.withLock { try $0.get() } }
-            return (proc.terminationStatus, output[0], output[1])
+            return (proc.terminationStatus, output[0], String(decoding: output[1], as: UTF8.self))
         } catch {
-            return (-1, "", error.localizedDescription)
+            return (-1, Data(), error.localizedDescription)
         }
     }
 }

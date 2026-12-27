@@ -32,10 +32,16 @@ python3 - "$HERE" <<'PY'
 import json, pathlib, sys
 root = pathlib.Path(sys.argv[1])
 shots = json.loads((root / "screenshots.json").read_text())
+pkg_files = json.loads((root / "package.json").read_text()).get("files", [])
 assert isinstance(shots, list) and 1 <= len(shots) <= 8, shots
 for rel in shots:
     assert isinstance(rel, str) and not rel.startswith("/") and ".." not in pathlib.PurePosixPath(rel).parts, rel
     assert (root / rel).is_file(), rel
+    covered = any(
+        entry == rel or rel.startswith(entry.rstrip("/") + "/")
+        for entry in pkg_files
+    )
+    assert covered, f"Screenshot {rel} is missing from package.json files allowlist"
 PY
 if command -v node >/dev/null 2>&1; then
     node --input-type=module -e '

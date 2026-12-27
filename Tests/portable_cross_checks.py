@@ -107,7 +107,7 @@ def test_1_crypto_and_wire_protocol(tmp: Path):
     script = f"""
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import * as oj from {json.dumps(str(PORTABLE))};
+import * as oj from {json.dumps(PORTABLE.as_uri())};
 
 // 1. Base64url padded & unpadded
 const sample = Buffer.from([0xfb, 0xff, 0x00, 0x10, 0x20]);
@@ -276,9 +276,7 @@ def test_2_blind_relay_security(procs):
 
 def make_fake_codex(bin_dir: Path):
     bin_dir.mkdir(parents=True, exist_ok=True)
-    codex_path = bin_dir / "codex"
-    codex_path.write_text(
-        """#!/usr/bin/env python3
+    script_body = """#!/usr/bin/env python3
 import json, os, subprocess, sys, time
 
 args = sys.argv[1:]
@@ -298,6 +296,26 @@ if "SLEEP_FOREVER" in prompt:
         with open(out_path, "w") as f:
             f.write("sleeping...\\n")
     time.sleep(60)
+    sys.exit(0)
+
+if "UNTRACKED_LATIN1" in prompt:
+    with open("untracked_notes.txt", "wb") as f:
+        f.write(b"caf\\xe9 untracked\\n")
+    if out_path:
+        with open(out_path, "w") as f:
+            f.write("created untracked latin1 file\\n")
+    sys.exit(0)
+
+if "SIMPLE_COMMIT" in prompt:
+    with open("remote_change.txt", "w") as f:
+        f.write("remote commit\\n")
+    subprocess.run(["git", "config", "user.email", "worker@oddjob.test"], check=True)
+    subprocess.run(["git", "config", "user.name", "Oddjob Worker"], check=True)
+    subprocess.run(["git", "add", "remote_change.txt"], check=True)
+    subprocess.run(["git", "commit", "-m", "feat: remote change"], check=True)
+    if out_path:
+        with open(out_path, "w") as f:
+            f.write("committed remote_change.txt\\n")
     sys.exit(0)
 
 is_resume = len(args) >= 2 and args[0] == "exec" and args[1] == "resume"
@@ -329,9 +347,15 @@ else:
     if out_path:
         with open(out_path, "w") as f:
             f.write("repaired to v2\\n")
-""",
-        encoding="utf-8",
-    )
+"""
+    if os.name == "nt":
+        py_impl = bin_dir / "fake_codex.py"
+        py_impl.write_text(script_body, encoding="utf-8")
+        codex_path = bin_dir / "codex.cmd"
+        codex_path.write_text(f'@echo off\r\n"{sys.executable}" "{py_impl}" %*\r\n', encoding="utf-8")
+        return codex_path
+    codex_path = bin_dir / "codex"
+    codex_path.write_text(script_body, encoding="utf-8")
     codex_path.chmod(0o755)
     return codex_path
 
@@ -356,7 +380,7 @@ def test_3_and_4_relay_pair_and_e2e_job(tmp: Path, relay_url: str, procs):
 
     worker_env = {
         "ODDJOB_HOME": str(worker_home),
-        "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+        "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
     }
     client_env = {"ODDJOB_HOME": str(client_home)}
 
@@ -479,7 +503,7 @@ def test_5_lan_pair_failover_cancel_and_private_guard(tmp: Path, relay_url: str,
     worker2_home = tmp / "worker-lan-home"
     worker2_env = {
         "ODDJOB_HOME": str(worker2_home),
-        "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+        "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
     }
 
     # Private network guard MUST refuse public / wildcard bind
@@ -668,6 +692,154 @@ def test_7_service_install_and_win_helpers(tmp: Path):
     assert win["winStateRoot"] == "C:\\Users\\alice\\AppData\\Local\\Oddjob"
     assert win["winSvc"]["kind"] == "schtasks"
     assert "/TN" in win["winSvc"]["installArgs"] and "OddjobWorker" in win["winSvc"]["installArgs"]
+    assert any("--state-root" in a and "Oddjob" in a for a in win["winSvc"]["installArgs"]), win["winSvc"]
+    print("  OK")
+
+
+def test_8_audit_regressions(tmp: Path, relay_url: str, fake_bin: Path, repo_dir: Path, procs):
+    print("[8/8] Audit regressions (P0-1 conflict guard, P0-2/P1-11 untracked+raw patch, P1-4 Unicode ID, P1-8 corrupt identity, P2-1/5/6/7/8/9/10)...")
+    # 8a. Unit checks via Node ESM: P1-8, P2-1, P2-7, P2-8, P2-10
+    unit_script = f"""
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import * as oj from {json.dumps(PORTABLE.as_uri())};
+
+// P1-8: Corrupt identity.json must throw without overwriting
+const badIdDir = {json.dumps(str(tmp / 'bad-id'))};
+fs.mkdirSync(badIdDir, {{ recursive: true }});
+const badIdPath = path.join(badIdDir, 'identity.json');
+fs.writeFileSync(badIdPath, '{{truncated');
+assert.throws(() => oj.loadOrCreateIdentity(badIdDir), /Corrupted identity\\.json/);
+assert.equal(fs.readFileSync(badIdPath, 'utf8'), '{{truncated');
+
+// P2-1: Pre-aborted AbortSignal must reject cleanly (no uncaught error)
+const ac = new AbortController();
+ac.abort();
+await assert.rejects(() => oj.httpRequest('http://127.0.0.1:1/test', {{ signal: ac.signal }}), /aborted/);
+
+// P2-8: Claude runner must pass prompt via stdin (-p without CLI prompt text)
+const claudeBuilt = oj.buildRunnerArgs('claude', {{ worktree: '/tmp', model: '', effort: '', extra_dirs: [] }}, {{
+  jobDir: '/tmp/job',
+  promptText: 'Explain %TEMP% literally',
+  promptFile: '/tmp/job/prompt.txt',
+  outputPath: '/tmp/job/last.txt',
+}});
+assert.equal(claudeBuilt.stdinPath, '/tmp/job/prompt.txt');
+assert(!claudeBuilt.args.includes('Explain %TEMP% literally'), 'Claude prompt must not be on CLI');
+
+// P2-10: ensureDirSecure must preserve existing directory permissions
+if (process.platform !== 'win32') {{
+  const sharedDir = {json.dumps(str(tmp / 'shared-dir'))};
+  fs.mkdirSync(sharedDir, {{ mode: 0o755 }});
+  fs.chmodSync(sharedDir, 0o755);
+  oj.ensureDirSecure(sharedDir);
+  assert.equal(fs.statSync(sharedDir).mode & 0o777, 0o755);
+}}
+console.log('AUDIT_UNIT_OK');
+"""
+    u_res = subprocess.run(["node", "--input-type=module", "-e", unit_script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+    assert "AUDIT_UNIT_OK" in u_res.stdout
+
+    # 8b. P2-6: worker install --bind private:47621 --relay ... followed by worker pair --relay ... preserves LAN URLs
+    p26_home = tmp / "p26-worker"
+    p26_client = tmp / "p26-client"
+    run_cli(["worker", "install", "--bind", "127.0.0.1:47629", "--relay", relay_url, "--dry-run"], env={"ODDJOB_HOME": str(p26_home)})
+    p26_proc, p26_wait = start_daemon(["worker", "pair", "--relay", relay_url, "--ttl", "60"], env={"ODDJOB_HOME": str(p26_home)}, procs=procs)
+    p26_c = json.loads(run_cli(["target", "pair", p26_wait["pair_code"], "--name", "p26-box"], env={"ODDJOB_HOME": str(p26_client)}).stdout)
+    assert "http://127.0.0.1:47629" in p26_c["lan_urls"], f"Expected saved bind LAN URL, got {p26_c}"
+    p26_proc.wait(timeout=10)
+
+    # 8c. P0-1 (local dirty conflict protection) + P0-2/P1-11 (untracked non-UTF-8 file preserved) + P2-9 (custom --jobs-dir lookup by ID)
+    w_home = tmp / "reg-worker"
+    c_home = tmp / "reg-client"
+    w_env = {"ODDJOB_HOME": str(w_home), "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+    c_env = {"ODDJOB_HOME": str(c_home)}
+
+    w_proc, w_ready = start_daemon(["worker-serve", "--bind", "127.0.0.1:0", "--slots", "2"], env=w_env, procs=procs)
+    w_port = w_ready["port"]
+    p_proc, p_wait = start_daemon(["worker", "pair", "--bind", f"127.0.0.1:{w_port}", "--ttl", "60"], env=w_env, procs=procs)
+    run_cli(["target", "pair", p_wait["pair_code"], "--name", "reg-box"], env=c_env)
+    p_proc.wait(timeout=10)
+
+    # Untracked Latin-1 file test (P0-2 + P1-11)
+    prompt_u = tmp / "prompt-untracked.txt"
+    prompt_u.write_text("UNTRACKED_LATIN1\n", encoding="utf-8")
+    custom_jobs_dir = tmp / "custom-jobs"
+    custom_jobs_dir.mkdir(mode=0o755)
+    if os.name == "posix":
+        os.chmod(custom_jobs_dir, 0o755)
+    l_u = json.loads(run_cli([
+        "launch", "--job-id", "reg-untracked-1", "--repo", str(repo_dir), "--new-worktree",
+        "--prompt-file", str(prompt_u), "--target", "reg-box", "--runner", "codex",
+        "--jobs-dir", str(custom_jobs_dir), "--return-to", "wait",
+    ], env=c_env).stdout)
+    # P2-10: custom --jobs-dir permissions must not be clobbered to 0700
+    if os.name == "posix":
+        assert stat.S_IMODE(custom_jobs_dir.stat().st_mode) == 0o755
+    # P2-9: wait & status by bare job ID (resolved through registry)
+    w_u = json.loads(run_cli(["wait", "--brief", "reg-untracked-1"], env=c_env).stdout)
+    assert w_u["exit_code"] == 0, w_u
+    patch_file = Path(l_u["job_dir"]) / "uncommitted.patch"
+    assert patch_file.is_file(), "Missing uncommitted.patch for untracked worker file!"
+    patch_bytes = patch_file.read_bytes()
+    assert b"untracked_notes.txt" in patch_bytes and b"caf\xe9 untracked" in patch_bytes, patch_bytes
+    assert b"\xef\xbf\xbd" not in patch_bytes, "Non-UTF-8 byte corrupted to U+FFFD!"
+
+    # P0-1: Local edit in worktree during remote job must NOT be destroyed by git reset --hard
+    prompt_c = tmp / "prompt-conflict.txt"
+    prompt_c.write_text("SIMPLE_COMMIT\n", encoding="utf-8")
+    conflict_wt = tmp / "conflict-wt"
+    subprocess.run(["git", "-C", str(repo_dir), "worktree", "add", str(conflict_wt), "-b", "exp/reg-conflict-1"], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    # Dirty local file BEFORE launching (or while running) so integration sees dirty tree
+    local_file = conflict_wt / "README.md"
+    local_file.write_text("# Locally Edited - Must Survive!\n", encoding="utf-8")
+    l_c = json.loads(run_cli([
+        "launch", "--job-id", "reg-conflict-1", "--repo", str(repo_dir), "--worktree", str(conflict_wt),
+        "--prompt-file", str(prompt_c), "--target", "reg-box", "--runner", "codex", "--return-to", "wait",
+    ], env=c_env).stdout)
+    w_c = json.loads(run_cli(["wait", "--brief", l_c["job_dir"]], env=c_env, check=False).stdout)
+    assert local_file.read_text(encoding="utf-8") == "# Locally Edited - Must Survive!\n", "Local edits were destroyed!"
+    res_c = json.loads((Path(l_c["job_dir"]) / "result.json").read_text(encoding="utf-8"))
+    assert res_c.get("integration_conflict") is True and res_c["exit_code"] == 1, res_c
+    assert (Path(l_c["job_dir"]) / "changes.bundle").is_file(), "changes.bundle must be preserved on conflict!"
+    subprocess.run(["git", "-C", str(repo_dir), "worktree", "remove", "--force", str(conflict_wt)], check=True)
+    subprocess.run(["git", "-C", str(repo_dir), "branch", "-D", "exp/reg-conflict-1"], check=True)
+
+    stop_proc(w_proc)
+
+    # 8d. Optional Swift interop check when Swift CLI path is passed as argv[1] (P1-4 Unicode job ID + P2-5 pair_slots seconds)
+    if len(sys.argv) > 1 and Path(sys.argv[1]).is_file():
+        swift_cli = sys.argv[1]
+        sw_home = tmp / "swift-worker"
+        sw_env = os.environ.copy()
+        sw_env["ODDJOB_HOME"] = str(sw_home)
+        sw_env["PATH"] = f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+        sw_proc = subprocess.Popen(
+            [swift_cli, "worker-serve", "--bind", "127.0.0.1:0", "--slots", "2"],
+            env=sw_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
+        )
+        procs.append(sw_proc)
+        sw_ready = json.loads(sw_proc.stdout.readline())
+        sw_port = sw_ready["port"]
+        # Pair using portable worker pair against Swift worker-serve via shared pair_slots (tests P2-5 seconds unit!)
+        sp_proc, sp_wait = start_daemon(
+            ["worker", "pair", "--bind", f"127.0.0.1:{sw_port}", "--ttl", "60"],
+            env={"ODDJOB_HOME": str(sw_home)}, procs=procs,
+        )
+        run_cli(["target", "pair", sp_wait["pair_code"], "--name", "swift-box"], env=c_env)
+        sp_proc.wait(timeout=10)
+
+        # P1-4: Dispatch Unicode job ID from portable Node client to Swift worker!
+        l_uni = json.loads(run_cli([
+            "launch", "--job-id", "测试-unicode-1", "--repo", str(repo_dir), "--new-worktree",
+            "--prompt-file", str(prompt_c), "--target", "swift-box", "--runner", "codex", "--return-to", "wait",
+        ], env=c_env).stdout)
+        w_uni = json.loads(run_cli(["wait", "--brief", l_uni["job_dir"]], env=c_env).stdout)
+        assert w_uni["exit_code"] == 0, f"Unicode job ID Node->Swift failed: {w_uni}"
+        assert (Path(l_uni["worktree"]) / "remote_change.txt").read_text(encoding="utf-8").strip() == "remote commit"
+        stop_proc(sw_proc)
+
     print("  OK")
 
 
@@ -681,8 +853,9 @@ def main():
         test_5_lan_pair_failover_cancel_and_private_guard(tmp, relay_url, client_env, fake_bin, repo_dir, procs)
         test_6_legacy_bearer_compat(tmp, procs)
         test_7_service_install_and_win_helpers(tmp)
+        test_8_audit_regressions(tmp, relay_url, fake_bin, repo_dir, procs)
         stop_proc(relay_proc)
-        print("\nALL 7 PORTABLE CROSS-PLATFORM CHECKS PASSED!")
+        print("\nALL 8 PORTABLE CROSS-PLATFORM CHECKS PASSED!")
     finally:
         for p in reversed(procs):
             stop_proc(p)

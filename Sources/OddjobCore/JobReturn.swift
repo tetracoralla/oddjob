@@ -116,7 +116,7 @@ extension AgentJob {
         guard !paths.isEmpty else { throw WatchError("至少需要一个任务目录") }
         let fm = FileManager.default
         let validated: [(job: AgentJob, meta: [String: Any], id: String)] = try paths.map { path in
-            let job = AgentJob(path)
+            let job = try AgentDispatch.resolveJob(path)
             let meta = try job.read("meta.json")
             guard try ReturnRoute.from(meta) == .wait,
                   let id = meta["job_id"] as? String, !id.isEmpty,
@@ -137,6 +137,9 @@ extension AgentJob {
             let locked = flock(fd, LOCK_SH) == 0
             close(fd)
             guard locked else { throw WatchError("等待任务时中断") }
+            while !fm.fileExists(atPath: job.file("result.json").path) && job.isPortableSupervisorAlive {
+                Thread.sleep(forTimeInterval: 0.1)
+            }
             if !fm.fileExists(atPath: job.file("result.json").path) {
                 try? RemoteDispatch.reconcileIfNeeded(job)
             }

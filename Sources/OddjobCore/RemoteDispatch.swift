@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import os
 
 // MARK: - Private Network Boundary Guard
 
@@ -1297,6 +1298,12 @@ private final class BlindRelayState: @unchecked Sendable {
             }
             return true
         }
+        for (dev, inbox) in inboxes {
+            inbox.pendingReqIds.removeAll { requests[$0] == nil }
+            if inbox.pendingReqIds.isEmpty && inbox.pollWaiters.isEmpty {
+                inboxes.removeValue(forKey: dev)
+            }
+        }
     }
 
     func postOffer(slotId: String, sealedOffer: String, ttlSec: Int) -> (status: Int, body: [String: Any]) {
@@ -1740,6 +1747,34 @@ package enum RemoteDispatch {
         return false
     }
 
+    private static let pathSegmentAllowed: CharacterSet = {
+        var cs = CharacterSet.urlPathAllowed
+        cs.remove(charactersIn: "/?#%")
+        return cs
+    }()
+
+    private static func percentEncodeSegment(_ raw: String) -> String {
+        raw.addingPercentEncoding(withAllowedCharacters: pathSegmentAllowed) ?? raw
+    }
+
+    private static func decodePathSegment(_ raw: String) -> String? {
+        let bytes = Array(raw.utf8)
+        var i = 0
+        while i < bytes.count {
+            if bytes[i] == 0x25 { // '%'
+                guard i + 2 < bytes.count else { return nil }
+                func isHex(_ b: UInt8) -> Bool {
+                    (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x46) || (b >= 0x61 && b <= 0x66)
+                }
+                guard isHex(bytes[i + 1]) && isHex(bytes[i + 2]) else { return nil }
+                i += 3
+            } else {
+                i += 1
+            }
+        }
+        return raw.removingPercentEncoding
+    }
+
     private static func splitPathAndQuery(_ rawTarget: String) -> (path: String, query: [String: String]) {
         let parts = rawTarget.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
         let path = String(parts[0])
@@ -1781,29 +1816,50 @@ package enum RemoteDispatch {
         proc.standardInput = inPipe
         proc.standardOutput = outPipe
         proc.standardError = errPipe
-        try proc.run()
 
         var envelope = payload
         if let rawInput {
             envelope["raw_base64"] = rawInput.base64EncodedString()
         }
         let encoded = try JSONSerialization.data(withJSONObject: envelope, options: [.withoutEscapingSlashes])
-        try inPipe.fileHandleForWriting.write(contentsOf: encoded)
-        try inPipe.fileHandleForWriting.close()
 
-        let deadline = Date().addingTimeInterval(timeoutSec)
-        while proc.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.05)
+        let group = DispatchGroup()
+        group.enter()
+        proc.terminationHandler = { _ in group.leave() }
+        try proc.run()
+
+        let outBox = OSAllocatedUnfairLock(initialState: Result<Data, Error>.success(Data()))
+        let errBox = OSAllocatedUnfairLock(initialState: Result<Data, Error>.success(Data()))
+        let inBox = OSAllocatedUnfairLock(initialState: Result<Void, Error>.success(()))
+
+        DispatchQueue.global(qos: .userInitiated).async(group: group) {
+            let res = Result<Void, Error> {
+                try inPipe.fileHandleForWriting.write(contentsOf: encoded)
+                try inPipe.fileHandleForWriting.close()
+            }
+            inBox.withLock { $0 = res }
         }
-        if proc.isRunning {
-            proc.terminate()
+        DispatchQueue.global(qos: .userInitiated).async(group: group) {
+            let res = Result { try outPipe.fileHandleForReading.readToEnd() ?? Data() }
+            outBox.withLock { $0 = res }
+        }
+        DispatchQueue.global(qos: .userInitiated).async(group: group) {
+            let res = Result { try errPipe.fileHandleForReading.readToEnd() ?? Data() }
+            errBox.withLock { $0 = res }
+        }
+
+        guard group.wait(timeout: .now() + timeoutSec) == .success else {
+            if proc.isRunning { proc.terminate() }
+            try? inPipe.fileHandleForWriting.close()
             throw WatchError("SSH 远端调用超时：\(op)")
         }
-        let stdout = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let stderr = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        guard proc.terminationStatus == 0 else {
+        let stdout = try outBox.withLock { try $0.get() }
+        let stderrData = try errBox.withLock { try $0.get() }
+        let stderr = String(decoding: stderrData, as: UTF8.self)
+        if proc.terminationStatus != 0 {
             throw WatchError("SSH 远端执行失败（\(proc.terminationStatus)）：\(stderr.trimmingCharacters(in: .whitespacesAndNewlines))")
         }
+        try inBox.withLock { try $0.get() }
         if let obj = (try? JSONSerialization.jsonObject(with: stdout)) as? [String: Any],
            let b64 = obj["raw_base64"] as? String,
            let raw = Data(base64Encoded: b64) {
@@ -2207,34 +2263,49 @@ package enum RemoteDispatch {
         let fm = FileManager.default
         var backoff: TimeInterval = 1.0
         var finalPayload: [String: Any]?
+        let encodedJobId = percentEncodeSegment(jobId)
+        var remoteCancelConfirmed = false
+        var lastCancelAttempt: Date? = nil
+        var timedOutRecorded = false
+
+        func attemptRemoteCancel() {
+            let now = Date()
+            if let last = lastCancelAttempt, now.timeIntervalSince(last) < 5.0 { return }
+            lastCancelAttempt = now
+            if let res = try? requestWithFailover(
+                target: target,
+                path: "/v1/jobs/\(encodedJobId)/cancel",
+                sshOp: "cancel",
+                sshPayload: ["job_id": jobId],
+                method: "POST",
+                timeoutSec: 15
+            ), res.status == 200 {
+                remoteCancelConfirmed = true
+            }
+        }
 
         while true {
             if fm.fileExists(atPath: job.file("cancelled.json").path) {
-                _ = try? requestWithFailover(
-                    target: target,
-                    path: "/v1/jobs/\(jobId)/cancel",
-                    sshOp: "cancel",
-                    sshPayload: ["job_id": jobId],
-                    method: "POST",
-                    timeoutSec: 15
-                )
+                attemptRemoteCancel()
             }
-            if let globalDeadline, Date() >= globalDeadline {
-                _ = try? requestWithFailover(
-                    target: target,
-                    path: "/v1/jobs/\(jobId)/cancel",
-                    sshOp: "cancel",
-                    sshPayload: ["job_id": jobId],
-                    method: "POST",
-                    timeoutSec: 15
-                )
-                try? AgentJob.writeJSON(["timed_out_at": Date().timeIntervalSince1970], to: job.file("timed_out.json"))
+            if let globalDeadline {
+                let now = Date()
+                if now >= globalDeadline {
+                    if !timedOutRecorded {
+                        timedOutRecorded = true
+                        try? AgentJob.writeJSON(["timed_out_at": now.timeIntervalSince1970], to: job.file("timed_out.json"))
+                    }
+                    attemptRemoteCancel()
+                    if now >= globalDeadline.addingTimeInterval(30) {
+                        throw WatchError("远端任务超时且未在宽限期内收敛（cancel_confirmed=\(remoteCancelConfirmed)）")
+                    }
+                }
             }
 
             do {
                 let res = try requestWithFailover(
                     target: target,
-                    path: "/v1/jobs/\(jobId)?wait=20",
+                    path: "/v1/jobs/\(encodedJobId)?wait=20",
                     sshOp: "status",
                     sshPayload: ["job_id": jobId, "wait": 20],
                     method: "GET",
@@ -2252,14 +2323,22 @@ package enum RemoteDispatch {
                         break
                     }
                 } else if res.status == 404 {
+                    try? fm.removeItem(at: job.file("phase.json"))
                     throw WatchError("远端任务记录不存在：\(jobId)")
                 } else {
+                    if let globalDeadline, Date() >= globalDeadline.addingTimeInterval(30) {
+                        throw WatchError("远端任务超时且状态查询持续失败（HTTP \(res.status)，cancel_confirmed=\(remoteCancelConfirmed)）")
+                    }
                     Thread.sleep(forTimeInterval: backoff)
                     backoff = min(backoff * 2, 10.0)
                 }
             } catch {
-                if let globalDeadline, Date() >= globalDeadline.addingTimeInterval(30) {
+                if error.localizedDescription.hasPrefix("远端任务记录不存在：") ||
+                   error.localizedDescription.hasPrefix("远端任务超时且") {
                     throw error
+                }
+                if let globalDeadline, Date() >= globalDeadline.addingTimeInterval(30) {
+                    throw WatchError("远端任务超时且连接失败（cancel_confirmed=\(remoteCancelConfirmed)）：\(error.localizedDescription)")
                 }
                 Thread.sleep(forTimeInterval: backoff)
                 backoff = min(backoff * 2, 10.0)
@@ -2278,7 +2357,7 @@ package enum RemoteDispatch {
             let expectedSha = art["sha256"] as? String
             let dl = try requestWithFailover(
                 target: target,
-                path: "/v1/jobs/\(jobId)/artifacts/\(name)",
+                path: "/v1/jobs/\(encodedJobId)/artifacts/\(percentEncodeSegment(name))",
                 sshOp: "fetch",
                 sshPayload: ["job_id": jobId, "name": name],
                 method: "GET",
@@ -2298,20 +2377,47 @@ package enum RemoteDispatch {
 
         let worktree = (meta["primary_git_worktree"] as? String) ?? (meta["worktree"] as? String) ?? ""
         let baseSha = (meta["base_sha"] as? String) ?? ""
+        let expectedBranch = (meta["branch"] as? String) ?? ""
+        let skipGit = (meta["skip_git_repo_check"] as? Bool) ?? false
+        let locallyCancelled = fm.fileExists(atPath: job.file("cancelled.json").path)
         let remoteResult = (payload["result"] as? [String: Any]) ?? [:]
         let remoteHead = (remoteResult["head_sha"] as? String) ?? ""
         let bundleURL = job.file("changes.bundle")
 
-        if !worktree.isEmpty && !baseSha.isEmpty && !remoteHead.isEmpty && remoteHead != baseSha &&
-            fm.fileExists(atPath: bundleURL.path) {
-            _ = try runGit(worktree, ["fetch", "-f", bundleURL.path, "HEAD:refs/oddjob-remote/\(jobId)"], timeout: 60)
-            _ = try runGit(worktree, ["reset", "--hard", remoteHead], timeout: 30)
+        var integrationError: String? = nil
+        if !skipGit && !locallyCancelled && !worktree.isEmpty && !baseSha.isEmpty && !remoteHead.isEmpty && remoteHead != baseSha {
+            guard fm.fileExists(atPath: bundleURL.path) else {
+                throw WatchError("远端任务产生新提交 \(remoteHead.prefix(8))，但缺少 changes.bundle，已保留远端工作树")
+            }
+            let remoteRef = "refs/oddjob-remote/\(jobId)"
+            _ = try runGit(worktree, ["fetch", "-f", bundleURL.path, "HEAD:\(remoteRef)"], timeout: 60)
+            let fetchedSha = try runGit(worktree, ["rev-parse", remoteRef], timeout: 15)
+            guard fetchedSha == remoteHead else {
+                throw WatchError("远端 bundle 校验失败：期望提交 \(remoteHead.prefix(8))，实际 \(fetchedSha.prefix(8))")
+            }
+
+            let localHead = try runGit(worktree, ["rev-parse", "HEAD"], timeout: 15)
+            let localBranch = try runGit(worktree, ["rev-parse", "--abbrev-ref", "HEAD"], timeout: 15)
+            let localDirty = try runGit(worktree, ["status", "--porcelain"], timeout: 15)
+            if !expectedBranch.isEmpty && expectedBranch != "HEAD" && localBranch != expectedBranch {
+                integrationError = "本地工作树分支已切换（期望 \(expectedBranch)，当前 \(localBranch)），已保留 bundle 与 \(remoteRef) 未覆写本地改动"
+            } else if localHead != baseSha {
+                integrationError = "本地工作树 HEAD 已偏离基线（期望 \(baseSha.prefix(8))，当前 \(localHead.prefix(8))），已保留 bundle 与 \(remoteRef) 未覆写本地改动"
+            } else if !localDirty.isEmpty {
+                integrationError = "本地工作树存在未提交改动，已保留 bundle 与 \(remoteRef) 避免覆写本地文件"
+            } else {
+                do {
+                    _ = try runGit(worktree, ["merge", "--ff-only", remoteHead], timeout: 30)
+                } catch {
+                    integrationError = "无法快进合并远端提交 \(remoteHead.prefix(8))：\(error.localizedDescription)（已保留 bundle 与 \(remoteRef)）"
+                }
+            }
         }
 
         var localResult = remoteResult
         localResult["job_id"] = jobId
         localResult["base_sha"] = baseSha
-        localResult["branch"] = (meta["branch"] as? String) ?? ""
+        localResult["branch"] = expectedBranch
         localResult["worktree"] = (meta["worktree"] as? String) ?? ""
         localResult["target"] = target.name
         if let hn = payload["hostname"] as? String, !hn.isEmpty {
@@ -2326,27 +2432,38 @@ package enum RemoteDispatch {
         if fm.fileExists(atPath: job.file("uncommitted.patch").path) {
             localResult["uncommitted_patch"] = job.file("uncommitted.patch").path
         }
-        if fm.fileExists(atPath: job.file("cancelled.json").path) {
+        if let integrationError {
+            localResult["integration_conflict"] = true
+            localResult["error"] = integrationError
+            localResult["exit_code"] = 1
+        }
+        if locallyCancelled {
             localResult["cancelled"] = true
             localResult["exit_code"] = 130
         }
 
-        // Clean remote worktree after local bundle & artifacts are safely verified on disk
+        // Persist durable local result BEFORE requesting remote cleanup.
+        try AgentJob.writeJSON(localResult, to: job.file("result.json"))
+
+        // Clean remote worktree after local result & verified artifacts are safely persisted on disk
         _ = try? requestWithFailover(
             target: target,
-            path: "/v1/jobs/\(jobId)",
+            path: "/v1/jobs/\(encodedJobId)",
             sshOp: "delete",
             sshPayload: ["job_id": jobId],
             method: "DELETE",
             timeoutSec: 20
         )
 
-        try AgentJob.writeJSON(localResult, to: job.file("result.json"))
         let route = try ReturnRoute.from(meta)
         let session = (meta["session_id"] as? String) ?? ""
         let cancelled = localResult["cancelled"] as? Bool == true
         if route != .wait && !cancelled {
-            try job.deliver(manual: false, expectedSession: session, expectedRoute: route)
+            do {
+                try job.deliver(manual: false, expectedSession: session, expectedRoute: route)
+            } catch {
+                FileHandle.standardError.write(Data("远端任务回调未确认（执行结果已保留）：\(error.localizedDescription)\n".utf8))
+            }
         }
     }
 
@@ -2409,7 +2526,7 @@ package enum RemoteDispatch {
               let jobId = rs["remote_job_id"] as? String else { return }
         _ = try? requestWithFailover(
             target: target,
-            path: "/v1/jobs/\(jobId)/cancel",
+            path: "/v1/jobs/\(percentEncodeSegment(jobId))/cancel",
             sshOp: "cancel",
             sshPayload: ["job_id": jobId],
             method: "POST",
@@ -2563,81 +2680,122 @@ package enum RemoteDispatch {
             guard let prompt = spec["prompt"] as? String, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 return (400, ["ok": false, "error": "empty prompt"])
             }
-            let specDigest = (spec["spec_digest"] as? String) ?? ""
-            let specFile = specsDir.appendingPathComponent("\(jobId).json")
-
-            lock.lock()
-            if FileManager.default.fileExists(atPath: specFile.path),
-               let data = try? Data(contentsOf: specFile),
-               let existing = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-                lock.unlock()
-                let existingDigest = (existing["spec_digest"] as? String) ?? ""
-                if !specDigest.isEmpty && existingDigest == specDigest {
-                    return (200, ["ok": true, "job_id": jobId, "state": "running", "idempotent": true])
-                }
-                return (409, ["ok": false, "error": "job_id already exists with different specification"])
+            let runnerName = (spec["runner"] as? String) ?? "codex"
+            guard let workerEnum = Worker(rawValue: runnerName) else {
+                return (400, ["ok": false, "error": "unsupported runner: \(runnerName)"])
+            }
+            do {
+                _ = try workerEnum.command()
+            } catch {
+                return (400, ["ok": false, "error": error.localizedDescription])
             }
 
+            let specDigest = (spec["spec_digest"] as? String) ?? ""
+            let specFile = specsDir.appendingPathComponent("\(jobId).json")
             let baseSha = (spec["base_sha"] as? String) ?? ""
             let skipGit = (spec["skip_git_repo_check"] as? Bool) ?? false
             let bare = reposDir.appendingPathComponent("\(repoKey).git", isDirectory: true)
             let wt = worktreesDir.appendingPathComponent(jobId, isDirectory: true)
 
-            do {
-                if !skipGit && !baseSha.isEmpty {
-                    guard FileManager.default.fileExists(atPath: bare.path) else {
-                        lock.unlock()
-                        return (400, ["ok": false, "error": "missing repository bundle for \(repoKey)"])
-                    }
-                    let addRes = OddjobCollector.runCommand(
+            var createdGitWorktree = false
+            var createdWorktreeDir = false
+
+            func rollbackWorktree() {
+                if createdGitWorktree && FileManager.default.fileExists(atPath: bare.path) {
+                    _ = OddjobCollector.runCommand(
                         executable: AgentJob.gitExecutable,
-                        args: ["-C", bare.path, "worktree", "add", "-f", wt.path, "-B", "exp/\(jobId)", baseSha],
+                        args: ["-C", bare.path, "worktree", "remove", "--force", wt.path],
                         cwd: nil,
-                        timeout: 60
+                        timeout: 30
                     )
-                    guard addRes.exitCode == 0 else {
-                        lock.unlock()
-                        return (500, ["ok": false, "error": "worktree add failed: \(addRes.stderr)"])
-                    }
-                } else {
-                    try FileManager.default.createDirectory(at: wt, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                    _ = OddjobCollector.runCommand(
+                        executable: AgentJob.gitExecutable,
+                        args: ["-C", bare.path, "branch", "-D", "exp/\(jobId)"],
+                        cwd: nil,
+                        timeout: 15
+                    )
                 }
+                if createdWorktreeDir || createdGitWorktree {
+                    try? FileManager.default.removeItem(at: wt)
+                }
+                try? FileManager.default.removeItem(at: specFile)
+            }
 
-                let promptURL = root.appendingPathComponent("prompt-\(jobId).txt")
-                try Data(prompt.utf8).write(to: promptURL, options: .atomic)
+            var options: [String: String] = [:]
+            let promptURL = root.appendingPathComponent("prompt-\(jobId).txt")
+            do {
+                var earlyResponse: (status: Int, body: [String: Any])? = nil
+                try {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    if FileManager.default.fileExists(atPath: specFile.path),
+                       let data = try? Data(contentsOf: specFile),
+                       let existing = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                        let existingDigest = (existing["spec_digest"] as? String) ?? ""
+                        if !specDigest.isEmpty && existingDigest == specDigest {
+                            earlyResponse = (200, ["ok": true, "job_id": jobId, "state": "running", "idempotent": true])
+                            return
+                        }
+                        earlyResponse = (409, ["ok": false, "error": "job_id already exists with different specification"])
+                        return
+                    }
+
+                    if !skipGit && !baseSha.isEmpty {
+                        guard FileManager.default.fileExists(atPath: bare.path) else {
+                            earlyResponse = (400, ["ok": false, "error": "missing repository bundle for \(repoKey)"])
+                            return
+                        }
+                        let addRes = OddjobCollector.runCommand(
+                            executable: AgentJob.gitExecutable,
+                            args: ["-C", bare.path, "worktree", "add", "-f", wt.path, "-B", "exp/\(jobId)", baseSha],
+                            cwd: nil,
+                            timeout: 60
+                        )
+                        guard addRes.exitCode == 0 else {
+                            earlyResponse = (500, ["ok": false, "error": "worktree add failed: \(addRes.stderr)"])
+                            return
+                        }
+                        createdGitWorktree = true
+                    } else {
+                        try FileManager.default.createDirectory(at: wt, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                        createdWorktreeDir = true
+                    }
+
+                    try Data(prompt.utf8).write(to: promptURL, options: .atomic)
+
+                    options = [
+                        "--job-id": jobId,
+                        "--repo": (!skipGit && !baseSha.isEmpty) ? bare.path : wt.path,
+                        "--worktree": wt.path,
+                        "--prompt-file": promptURL.path,
+                        "--runner": runnerName,
+                        "--return-to": "wait",
+                        "--jobs-dir": runsDir.path,
+                    ]
+                    if let model = spec["model"] as? String, !model.isEmpty { options["--model"] = model }
+                    if let effort = spec["effort"] as? String, !effort.isEmpty { options["--effort"] = effort }
+                    if let t = spec["timeout_sec"] as? Int { options["--timeout"] = "\(t)" }
+                    if let vc = spec["verify_command"] as? String, !vc.isEmpty { options["--verify"] = vc }
+                    if let vr = spec["verify_retries"] as? Int { options["--verify-retries"] = "\(vr)" }
+                    if let vt = spec["verify_timeout_sec"] as? Int { options["--verify-timeout"] = "\(vt)" }
+
+                    try AgentJob.writeJSON([
+                        "job_id": jobId,
+                        "spec_digest": specDigest,
+                        "repo_key": repoKey,
+                        "base_sha": baseSha,
+                        "worktree": wt.path,
+                        "skip_git_repo_check": skipGit,
+                    ], to: specFile)
+                }()
+                if let earlyResponse { return earlyResponse }
                 defer { try? FileManager.default.removeItem(at: promptURL) }
-
-                var options: [String: String] = [
-                    "--job-id": jobId,
-                    "--repo": (!skipGit && !baseSha.isEmpty) ? bare.path : wt.path,
-                    "--worktree": wt.path,
-                    "--prompt-file": promptURL.path,
-                    "--runner": (spec["runner"] as? String) ?? "codex",
-                    "--return-to": "wait",
-                    "--jobs-dir": runsDir.path,
-                ]
-                if let model = spec["model"] as? String, !model.isEmpty { options["--model"] = model }
-                if let effort = spec["effort"] as? String, !effort.isEmpty { options["--effort"] = effort }
-                if let t = spec["timeout_sec"] as? Int { options["--timeout"] = "\(t)" }
-                if let vc = spec["verify_command"] as? String, !vc.isEmpty { options["--verify"] = vc }
-                if let vr = spec["verify_retries"] as? Int { options["--verify-retries"] = "\(vr)" }
-                if let vt = spec["verify_timeout_sec"] as? Int { options["--verify-timeout"] = "\(vt)" }
-
-                try AgentJob.writeJSON([
-                    "job_id": jobId,
-                    "spec_digest": specDigest,
-                    "repo_key": repoKey,
-                    "base_sha": baseSha,
-                    "worktree": wt.path,
-                    "skip_git_repo_check": skipGit,
-                ], to: specFile)
-                lock.unlock()
 
                 _ = try AgentDispatch.launch(options, extra: [], skipGit: skipGit)
                 return (200, ["ok": true, "job_id": jobId, "state": "running"])
             } catch {
-                lock.unlock()
-                try? FileManager.default.removeItem(at: specFile)
+                try? FileManager.default.removeItem(at: promptURL)
+                rollbackWorktree()
                 return (500, ["ok": false, "error": error.localizedDescription])
             }
         }
@@ -2667,33 +2825,77 @@ package enum RemoteDispatch {
                 let headRes = OddjobCollector.runCommand(
                     executable: AgentJob.gitExecutable, args: ["-C", wt, "rev-parse", "HEAD"], cwd: nil, timeout: 15
                 )
+                guard headRes.exitCode == 0 else {
+                    throw WatchError("git rev-parse HEAD failed: \(headRes.stderr)")
+                }
                 let headSha = headRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-                if headRes.exitCode == 0 && !headSha.isEmpty && headSha != baseSha {
-                    let bundlePath = runDir.appendingPathComponent("changes.bundle").path
-                    _ = OddjobCollector.runCommand(
+                if !headSha.isEmpty && headSha != baseSha {
+                    let bundleURL = runDir.appendingPathComponent("changes.bundle")
+                    let bundleRes = OddjobCollector.runCommand(
                         executable: AgentJob.gitExecutable,
-                        args: ["-C", wt, "bundle", "create", bundlePath, "\(baseSha)..HEAD"],
+                        args: ["-C", wt, "bundle", "create", bundleURL.path, "\(baseSha)..HEAD"],
                         cwd: nil, timeout: 60
                     )
-                    let diffRes = OddjobCollector.runCommand(
+                    guard bundleRes.exitCode == 0,
+                          let bundleSize = (try? FileManager.default.attributesOfItem(atPath: bundleURL.path)[.size] as? NSNumber)?.intValue,
+                          bundleSize > 0 else {
+                        try? FileManager.default.removeItem(at: bundleURL)
+                        throw WatchError("git bundle create failed: \(bundleRes.stderr)")
+                    }
+                    let verifyRes = OddjobCollector.runCommand(
+                        executable: AgentJob.gitExecutable,
+                        args: ["-C", wt, "bundle", "verify", bundleURL.path],
+                        cwd: nil, timeout: 30
+                    )
+                    guard verifyRes.exitCode == 0 else {
+                        try? FileManager.default.removeItem(at: bundleURL)
+                        throw WatchError("git bundle verify failed: \(verifyRes.stderr)")
+                    }
+                    let diffRes = OddjobCollector.runCommandData(
                         executable: AgentJob.gitExecutable,
                         args: ["-C", wt, "diff", "--binary", "\(baseSha)..HEAD"],
                         cwd: nil, timeout: 60
                     )
                     if diffRes.exitCode == 0 && !diffRes.stdout.isEmpty {
-                        try? Data(diffRes.stdout.utf8).write(to: runDir.appendingPathComponent("changes.diff"), options: .atomic)
+                        try diffRes.stdout.write(to: runDir.appendingPathComponent("changes.diff"), options: .atomic)
                     }
                 }
                 let stRes = OddjobCollector.runCommand(
                     executable: AgentJob.gitExecutable, args: ["-C", wt, "status", "--porcelain"], cwd: nil, timeout: 15
                 )
-                if stRes.exitCode == 0 && !stRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    let dirtyDiff = OddjobCollector.runCommand(
-                        executable: AgentJob.gitExecutable, args: ["-C", wt, "diff", "--binary", "HEAD"], cwd: nil, timeout: 30
+                guard stRes.exitCode == 0 else {
+                    throw WatchError("git status failed: \(stRes.stderr)")
+                }
+                if !stRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let tmpIndex = runDir.appendingPathComponent(".tmp-index-\(UUID().uuidString)")
+                    defer { try? FileManager.default.removeItem(at: tmpIndex) }
+                    var gitEnv = ProcessInfo.processInfo.environment
+                    gitEnv["GIT_INDEX_FILE"] = tmpIndex.path
+                    let readTreeRes = OddjobCollector.runCommand(
+                        executable: AgentJob.gitExecutable,
+                        args: ["-C", wt, "read-tree", "HEAD"],
+                        cwd: nil, timeout: 30, environment: gitEnv
                     )
-                    if dirtyDiff.exitCode == 0 && !dirtyDiff.stdout.isEmpty {
-                        try? Data(dirtyDiff.stdout.utf8).write(to: runDir.appendingPathComponent("uncommitted.patch"), options: .atomic)
+                    guard readTreeRes.exitCode == 0 else {
+                        throw WatchError("git read-tree HEAD failed: \(readTreeRes.stderr)")
                     }
+                    let addRes = OddjobCollector.runCommand(
+                        executable: AgentJob.gitExecutable,
+                        args: ["-C", wt, "add", "-A"],
+                        cwd: nil, timeout: 30, environment: gitEnv
+                    )
+                    guard addRes.exitCode == 0 else {
+                        throw WatchError("git add -A failed: \(addRes.stderr)")
+                    }
+                    let dirtyDiff = OddjobCollector.runCommandData(
+                        executable: AgentJob.gitExecutable,
+                        args: ["-C", wt, "diff", "--cached", "--binary", "HEAD"],
+                        cwd: nil, timeout: 30, environment: gitEnv
+                    )
+                    guard dirtyDiff.exitCode == 0, !dirtyDiff.stdout.isEmpty else {
+                        throw WatchError("导出未提交改动失败（含未跟踪文件）：\(dirtyDiff.stderr)")
+                    }
+                    try dirtyDiff.stdout.write(to: runDir.appendingPathComponent("uncommitted.patch"), options: .atomic)
                 }
             }
 
@@ -2742,7 +2944,7 @@ package enum RemoteDispatch {
                     if let m = metaDict["model"] as? String, !m.isEmpty { resDict["model"] = m }
                     if let e = metaDict["effort"] as? String, !e.isEmpty { resDict["effort"] = e }
                 }
-                let artifacts = (try? freezeDeliverablesIfNeeded(jobId: jobId, runDir: runDir)) ?? []
+                let artifacts = try freezeDeliverablesIfNeeded(jobId: jobId, runDir: runDir)
                 let cancelled = (resDict["cancelled"] as? Bool == true)
                 let code = (resDict["exit_code"] as? Int) ?? 1
                 let state = cancelled ? "cancelled" : (code == 0 ? "done" : "failed")
@@ -2838,7 +3040,15 @@ package enum RemoteDispatch {
                 if method == "GET" && path == "/v1/ping" {
                     return jsonResponse(200, handlePing())
                 }
-                let segs = path.split(separator: "/").map(String.init)
+                let rawSegs = path.split(separator: "/").map(String.init)
+                var segs: [String] = []
+                segs.reserveCapacity(rawSegs.count)
+                for rawSeg in rawSegs {
+                    guard let decoded = decodePathSegment(rawSeg) else {
+                        return jsonResponse(400, ["ok": false, "error": "invalid percent encoding in path"])
+                    }
+                    segs.append(decoded)
+                }
                 if segs.count == 4 && segs[0] == "v1" && segs[1] == "repos" {
                     let repoKey = segs[2]
                     if method == "POST" && segs[3] == "has-commit" {
@@ -3104,17 +3314,26 @@ package enum RemoteDispatch {
             return decoded
         }
 
-        let contentLength = Int(headers["content-length"] ?? "0") ?? 0
-        guard contentLength >= 0 && contentLength <= maxBytes else { return nil }
+        let contentLength: Int
+        if let rawLen = headers["content-length"] {
+            let trimmed = rawLen.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty, let parsed = Int(trimmed), parsed >= 0, parsed <= maxBytes else {
+                return nil
+            }
+            contentLength = parsed
+        } else {
+            contentLength = 0
+        }
         var body = initialBody
         while body.count < contentLength {
             let n = Darwin.read(fd, &chunk, min(chunk.count, contentLength - body.count))
             if n <= 0 {
                 if n < 0 && errno == EINTR { continue }
-                break
+                return nil
             }
             body.append(contentsOf: chunk[0..<n])
         }
+        guard body.count >= contentLength else { return nil }
         if body.count > contentLength { body = Data(body.prefix(contentLength)) }
         return body
     }
@@ -3141,8 +3360,8 @@ package enum RemoteDispatch {
             guard let data = try? Data(contentsOf: offerURL),
                   let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                   let sealed = obj["sealed_offer"] as? String,
-                  let expiresAt = obj["expires_at"] as? Double,
-                  expiresAt > now else {
+                  let rawExpiresAt = obj["expires_at"] as? Double,
+                  (rawExpiresAt > 1e11 ? rawExpiresAt / 1000.0 : rawExpiresAt) > now else {
                 sendJSON(fd: fd, status: 404, object: ["ok": false, "error": "slot_not_found"])
                 return
             }
@@ -3152,8 +3371,8 @@ package enum RemoteDispatch {
         if method == "POST" && action == "accept" {
             guard let offerData = try? Data(contentsOf: offerURL),
                   let offerObj = (try? JSONSerialization.jsonObject(with: offerData)) as? [String: Any],
-                  let expiresAt = offerObj["expires_at"] as? Double,
-                  expiresAt > now else {
+                  let rawExpiresAt = offerObj["expires_at"] as? Double,
+                  (rawExpiresAt > 1e11 ? rawExpiresAt / 1000.0 : rawExpiresAt) > now else {
                 sendJSON(fd: fd, status: 404, object: ["ok": false, "error": "slot_not_found"])
                 return
             }
@@ -3386,6 +3605,7 @@ package enum RemoteDispatch {
         defer { close(fd) }
         var tv = timeval(tv_sec: 60, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
         guard let head = readHTTPHead(fd: fd) else {
             sendJSON(fd: fd, status: 400, object: ["ok": false, "error": "malformed_headers"])
@@ -3480,6 +3700,7 @@ package enum RemoteDispatch {
         defer { close(fd) }
         var tv = timeval(tv_sec: 60, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
         guard let head = readHTTPHead(fd: fd) else {
             sendJSON(fd: fd, status: 400, object: ["ok": false, "error": "malformed_headers"])
@@ -3718,6 +3939,7 @@ package enum RemoteDispatch {
                         defer { close(clientFd) }
                         var tv = timeval(tv_sec: 15, tv_usec: 0)
                         setsockopt(clientFd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+                        setsockopt(clientFd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
                         guard let head = readHTTPHead(fd: clientFd) else {
                             sendJSON(fd: clientFd, status: 400, object: ["ok": false, "error": "malformed_headers"])
                             return
@@ -4027,6 +4249,14 @@ package enum RemoteDispatch {
         try fm.createDirectory(at: plistURL.deletingLastPathComponent(), withIntermediateDirectories: true)
 
         let homePath = AgentJob.home.path
+        var envVars: [String: String] = [
+            "HOME": homePath,
+            "PATH": "/opt/homebrew/bin:\(homePath)/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        ]
+        if let customHome = ProcessInfo.processInfo.environment["ODDJOB_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !customHome.isEmpty {
+            envVars["ODDJOB_HOME"] = AgentJob.root.path
+        }
         let plistDict: [String: Any] = [
             "Label": workerLaunchAgentLabel,
             "ProgramArguments": programArgs,
@@ -4034,10 +4264,7 @@ package enum RemoteDispatch {
             "KeepAlive": true,
             "StandardOutPath": AgentJob.root.appendingPathComponent("worker-daemon.stdout.log").path,
             "StandardErrorPath": AgentJob.root.appendingPathComponent("worker-daemon.stderr.log").path,
-            "EnvironmentVariables": [
-                "HOME": homePath,
-                "PATH": "/opt/homebrew/bin:\(homePath)/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-            ],
+            "EnvironmentVariables": envVars,
         ]
         let plistData = try PropertyListSerialization.data(fromPropertyList: plistDict, format: .xml, options: 0)
         try plistData.write(to: plistURL, options: .atomic)

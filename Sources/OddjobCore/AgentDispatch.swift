@@ -327,7 +327,7 @@ package enum AgentDispatch {
         return pid
     }
 
-    private static func resolveJob(_ target: String) throws -> AgentJob {
+    package static func resolveJob(_ target: String) throws -> AgentJob {
         let fm = FileManager.default
         let expanded = (target as NSString).expandingTildeInPath
         if fm.fileExists(atPath: expanded + "/meta.json") {
@@ -338,11 +338,34 @@ package enum AgentDispatch {
         }
         let runs = AgentJob.runs
         let candidate = AgentJob(runs.appendingPathComponent(target, isDirectory: true).path)
-        guard candidate.dir.deletingLastPathComponent().path == runs.resolvingSymlinksInPath().path,
-              fm.fileExists(atPath: candidate.file("meta.json").path) else {
-            throw WatchError("找不到任务 \(target)")
+        if candidate.dir.deletingLastPathComponent().path == runs.resolvingSymlinksInPath().path,
+           fm.fileExists(atPath: candidate.file("meta.json").path) {
+            return candidate
         }
-        return candidate
+        var matches: [String] = []
+        var seen = Set<String>()
+        if let files = try? fm.contentsOfDirectory(at: AgentJob.registry, includingPropertiesForKeys: nil) {
+            for entry in files where entry.pathExtension == "json" {
+                guard let data = try? Data(contentsOf: entry),
+                      let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                      (dict["job_id"] as? String) == target,
+                      let jobDir = dict["job_dir"] as? String, !jobDir.isEmpty else {
+                    continue
+                }
+                let resolved = AgentJob(jobDir)
+                guard fm.fileExists(atPath: resolved.file("meta.json").path) else { continue }
+                if seen.insert(resolved.dir.path).inserted {
+                    matches.append(resolved.dir.path)
+                }
+            }
+        }
+        if matches.count == 1 {
+            return AgentJob(matches[0])
+        }
+        if matches.count > 1 {
+            throw WatchError("任务名 \(target) 对应多个目录，请改传完整任务目录路径")
+        }
+        throw WatchError("找不到任务 \(target)")
     }
 
     private static func spawnProcessGroup(
@@ -501,6 +524,14 @@ package enum AgentDispatch {
                     }
                     if flock(fd, LOCK_SH | LOCK_NB) == 0 {
                         close(fd)
+                        if name == "supervisor.log" && job.isPortableSupervisorAlive {
+                            if failIfBusy { return false }
+                            while job.isPortableSupervisorAlive {
+                                Thread.sleep(forTimeInterval: 0.1)
+                            }
+                            waited = true
+                            break
+                        }
                         continue
                     }
                     let err = errno
@@ -820,21 +851,25 @@ package enum AgentDispatch {
             do {
                 try RemoteDispatch.superviseRemote(job, targetSpec: remoteTarget, tokenFile: meta.token_file)
             } catch {
-                let failResult: [String: Any] = [
-                    "job_id": meta.job_id,
-                    "base_sha": meta.base_sha,
-                    "branch": meta.branch,
-                    "worktree": meta.worktree,
-                    "target": remoteTarget,
-                    "exit_code": -1,
-                    "error": error.localizedDescription,
-                    "elapsed_sec": (Date().timeIntervalSince(started) * 10).rounded() / 10,
-                    "finished_at": Date().timeIntervalSince1970,
-                ]
-                try? Data("远端任务失败：\(error.localizedDescription)\n".utf8).write(to: job.file("last_message.txt"), options: .atomic)
-                try AgentJob.writeJSON(failResult, to: job.file("result.json"))
-                if meta.return_to != .wait {
-                    try? job.deliver(manual: false, expectedSession: meta.session_id, expectedRoute: meta.return_to)
+                if !FileManager.default.fileExists(atPath: job.file("result.json").path) {
+                    let failResult: [String: Any] = [
+                        "job_id": meta.job_id,
+                        "base_sha": meta.base_sha,
+                        "branch": meta.branch,
+                        "worktree": meta.worktree,
+                        "target": remoteTarget,
+                        "exit_code": -1,
+                        "error": error.localizedDescription,
+                        "elapsed_sec": (Date().timeIntervalSince(started) * 10).rounded() / 10,
+                        "finished_at": Date().timeIntervalSince1970,
+                    ]
+                    try? Data("远端任务失败：\(error.localizedDescription)\n".utf8).write(to: job.file("last_message.txt"), options: .atomic)
+                    try AgentJob.writeJSON(failResult, to: job.file("result.json"))
+                    if meta.return_to != .wait {
+                        try? job.deliver(manual: false, expectedSession: meta.session_id, expectedRoute: meta.return_to)
+                    }
+                } else {
+                    FileHandle.standardError.write(Data("远端收尾警告：\(error.localizedDescription)\n".utf8))
                 }
             }
             return

@@ -45,7 +45,7 @@ TARGET="$DIR/$NAME.app"
 if [ "$INSTALL" -eq 1 ]; then
     CLI="$TARGET/Contents/Helpers/oddjob"
     if { [ -e "$LINK" ] || [ -L "$LINK" ]; } && [ "$(readlink "$LINK" 2>/dev/null || true)" != "$CLI" ]; then
-        if ! { [ -f "$LINK" ] && [ ! -L "$LINK" ] && "$LINK" --help 2>/dev/null | grep -q "^oddjob launch --job-id "; }; then
+        if ! { [ -f "$LINK" ] && [ ! -L "$LINK" ] && file -b "$LINK" 2>/dev/null | grep -q "Mach-O" && "$LINK" --help 2>/dev/null | grep -q "^oddjob launch --job-id "; }; then
             echo "Refusing to replace unrelated CLI at $LINK" >&2
             exit 1
         fi

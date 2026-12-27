@@ -313,7 +313,7 @@ do {
         let items = try OddjobCollector().collect()
         try writeJSON(items.filter { args.count == 2 || $0.status.isActiveOrNeedsAttention }.map(row))
     case "status" where args.count == 2:
-        let job = AgentJob(args[1])
+        let job = try AgentDispatch.resolveJob(args[1])
         try? RemoteDispatch.reconcileIfNeeded(job)
         try writeJSON(row(try OddjobCollector().job(at: job.dir)))
     case "targets" where args.count == 1:

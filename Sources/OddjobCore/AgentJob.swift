@@ -85,6 +85,18 @@ package struct AgentJob: Sendable {
         return flock(fd, LOCK_SH | LOCK_NB) != 0 && errno == EWOULDBLOCK
     }
 
+    var isPortableSupervisorAlive: Bool {
+        let fm = FileManager.default
+        guard !fm.fileExists(atPath: file("result.json").path),
+              let raw = try? String(contentsOf: file("supervisor.pid"), encoding: .utf8)
+                  .trimmingCharacters(in: .whitespacesAndNewlines),
+              let pid = Int32(raw), pid > 1 else {
+            return false
+        }
+        if kill(pid, 0) == 0 { return true }
+        return errno == EPERM
+    }
+
     package func retry(expectedSession: String? = nil, expectedRoute: ReturnRoute? = nil) throws {
         try deliver(manual: true, expectedSession: expectedSession, expectedRoute: expectedRoute)
     }
