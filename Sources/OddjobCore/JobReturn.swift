@@ -137,6 +137,9 @@ extension AgentJob {
             let locked = flock(fd, LOCK_SH) == 0
             close(fd)
             guard locked else { throw WatchError("等待任务时中断") }
+            if !fm.fileExists(atPath: job.file("result.json").path) {
+                try? RemoteDispatch.reconcileIfNeeded(job)
+            }
             guard fm.fileExists(atPath: job.file("result.json").path) else {
                 throw WatchError("后台进程中断，未写入结果。请检查 supervisor.log")
             }

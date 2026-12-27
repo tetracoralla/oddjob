@@ -7,12 +7,24 @@ oddjob launch --job-id ID --repo DIR (--worktree DIR|auto | --new-worktree) --pr
     [--runner codex|claude|dsh|agy|opencode|zcode|mcode|kimi]
     [--model NAME] [--effort LEVEL] [--timeout SECONDS]
     [--verify COMMAND] [--verify-retries 0|1|2] [--verify-timeout SECONDS]
+    [--target NAME|tag:TAG|http://...|tcp://...|ssh://...] [--token-file FILE]
     [--extra-dir DIR ...] [--jobs-dir DIR] [--git-worktree DIR] [--skip-git-repo-check]
 oddjob list [--all]
 oddjob status JOB_DIR
 oddjob wait [--brief] JOB_DIR [JOB_DIR ...]
 oddjob cancel JOB_DIR|JOB_ID
 oddjob ack JOB_DIR|JOB_ID|--all
+oddjob targets
+oddjob pair <PAIR_CODE> --name <ALIAS> [--slots N] [--tags a,b]
+oddjob target pair <PAIR_CODE> --name <ALIAS> [--slots N] [--tags a,b]
+oddjob target remove <NAME>
+oddjob worker pair [--relay URL] [--bind private:47621] [--lan-url URL] [--slots N] [--tags a,b] [--ttl 300]
+oddjob worker install [--bind private:47621] [--relay URL] [--slots N] [--tags a,b] [--root DIR]
+oddjob worker status
+oddjob worker uninstall
+oddjob worker-serve [--bind <private-ip:port|private:port|none>] [--relay URL] [--token-file FILE] [--root DIR] [--slots N]
+oddjob relay-serve [--bind HOST:PORT]
+oddjob remote-rpc <op> [--root DIR]
 oddjob wait-idle [--fail-if-busy]
 oddjob retry JOB_DIR
 
@@ -21,18 +33,26 @@ oddjob retry JOB_DIR
   --effort:    仅 codex|claude|agy|mcode 支持。
   --extra-dir: 仅 codex|claude|dsh|agy|kimi 支持。
 
-回传路由说明：
+回传路由与跨网派单说明：
   省略 --return-to 时自动识别当前 OPENCODE_SESSION_ID 或 CODEX_THREAD_ID；单独传 --session-id 默认指向 OpenCode。
   --return-to antigravity 仅用于提供自身 agentapi 环境的常驻 Antigravity 宿主。
   wait 基于内核文件锁零轮询阻塞等待并输出含 exit_code 的结果，断开后可重复挂接。
   传入多个 JOB_DIR 时作为栅栏等全部完工后一次性返回 JSON 数组。
-  agy 仅调用 Antigravity CLI；codex 与 agy 沿用无人值守全访问权限，请仅用于可信提示词与授权工作树。
+  跨机/跨网派单支持零账号 E2EE 配对（worker pair / target pair），自动优先同网直连并在离线/跨网时无缝切换至盲中继。
+  agy 仅调用 Antigravity CLI；codex、claude、dsh 与 agy 沿用无人值守全访问权限，请仅用于可信提示词与授权工作树。
 """
+
+private func parseTags(_ raw: String?) -> [String]? {
+    guard let raw else { return nil }
+    return raw.split(separator: ",")
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+}
 
 private func launch(_ arguments: [String]) throws {
     let keys = ["--job-id", "--repo", "--worktree", "--prompt-file", "--session-id", "--return-to",
                 "--runner", "--model", "--effort", "--timeout", "--verify", "--verify-retries",
-                "--verify-timeout", "--jobs-dir", "--git-worktree"]
+                "--verify-timeout", "--target", "--token-file", "--jobs-dir", "--git-worktree"]
     var options: [String: String] = [:]
     var extra: [String] = []
     var skipGit = false
@@ -70,6 +90,186 @@ private func launch(_ arguments: [String]) throws {
     }
     let receipt = try AgentDispatch.launch(options, extra: extra, skipGit: skipGit)
     try writeJSON(receipt)
+}
+
+private func workerServe(_ arguments: [String]) throws {
+    var options: [String: String] = [:]
+    var it = arguments.makeIterator()
+    while let token = it.next() {
+        let pair = token.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+        guard let first = pair.first else { throw WatchError(help) }
+        let key = String(first)
+        guard ["--bind", "--relay", "--token-file", "--root", "--slots"].contains(key) else {
+            throw WatchError("未知 worker-serve 参数：\(key)")
+        }
+        guard let value = pair.count == 2 ? String(pair[1]) : it.next(), !value.isEmpty else {
+            throw WatchError("参数缺少取值：\(key)")
+        }
+        options[key] = value
+    }
+    let slots = options["--slots"].flatMap(Int.init)
+    if options["--slots"] != nil && (slots == nil || slots! <= 0) {
+        throw WatchError("无效的 --slots，需要正整数")
+    }
+    try RemoteDispatch.serve(
+        bindSpec: options["--bind"],
+        tokenFile: options["--token-file"],
+        relayURL: options["--relay"],
+        rootPath: options["--root"],
+        slots: slots
+    )
+}
+
+private func relayServe(_ arguments: [String]) throws {
+    var bindSpec = "127.0.0.1:47622"
+    var it = arguments.makeIterator()
+    while let token = it.next() {
+        let pair = token.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+        guard let first = pair.first else { throw WatchError(help) }
+        let key = String(first)
+        guard key == "--bind" else {
+            throw WatchError("未知 relay-serve 参数：\(key)")
+        }
+        guard let value = pair.count == 2 ? String(pair[1]) : it.next(), !value.isEmpty else {
+            throw WatchError("参数缺少取值：--bind")
+        }
+        bindSpec = value
+    }
+    try RemoteDispatch.serveRelay(bindSpec: bindSpec)
+}
+
+private func workerCommand(_ arguments: [String]) throws {
+    guard let sub = arguments.first else { throw WatchError(help) }
+    let rest = Array(arguments.dropFirst())
+    switch sub {
+    case "pair":
+        var options: [String: String] = [:]
+        var lanURLs: [String] = []
+        var hasLanFlag = false
+        var it = rest.makeIterator()
+        while let token = it.next() {
+            let pair = token.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard let first = pair.first else { throw WatchError(help) }
+            let key = String(first)
+            guard ["--relay", "--bind", "--lan-url", "--slots", "--tags", "--ttl"].contains(key) else {
+                throw WatchError("未知 worker pair 参数：\(key)")
+            }
+            guard let value = pair.count == 2 ? String(pair[1]) : it.next(), !value.isEmpty else {
+                throw WatchError("参数缺少取值：\(key)")
+            }
+            if key == "--lan-url" {
+                hasLanFlag = true
+                for part in value.split(separator: ",") {
+                    let s = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !s.isEmpty { lanURLs.append(s) }
+                }
+            } else {
+                options[key] = value
+            }
+        }
+        let slots = options["--slots"].flatMap(Int.init)
+        if options["--slots"] != nil && (slots == nil || slots! <= 0) {
+            throw WatchError("无效的 --slots，需要正整数")
+        }
+        let ttl = options["--ttl"].flatMap(Int.init) ?? 300
+        if options["--ttl"] != nil && options["--ttl"].flatMap(Int.init) == nil {
+            throw WatchError("无效的 --ttl，需要整数秒")
+        }
+        let receipt = try RemoteDispatch.workerPair(
+            relayURL: options["--relay"],
+            bindSpec: options["--bind"],
+            lanURLOverrides: hasLanFlag ? lanURLs : nil,
+            slots: slots,
+            tags: parseTags(options["--tags"]),
+            ttlSec: ttl
+        )
+        try writeJSON(receipt)
+    case "install":
+        var options: [String: String] = [:]
+        var it = rest.makeIterator()
+        while let token = it.next() {
+            let pair = token.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard let first = pair.first else { throw WatchError(help) }
+            let key = String(first)
+            guard ["--bind", "--relay", "--slots", "--tags", "--root"].contains(key) else {
+                throw WatchError("未知 worker install 参数：\(key)")
+            }
+            guard let value = pair.count == 2 ? String(pair[1]) : it.next(), !value.isEmpty else {
+                throw WatchError("参数缺少取值：\(key)")
+            }
+            options[key] = value
+        }
+        let slots = options["--slots"].flatMap(Int.init)
+        if options["--slots"] != nil && (slots == nil || slots! <= 0) {
+            throw WatchError("无效的 --slots，需要正整数")
+        }
+        try writeJSON(try RemoteDispatch.workerInstall(
+            bindSpec: options["--bind"],
+            relayURL: options["--relay"],
+            slots: slots,
+            tags: parseTags(options["--tags"]),
+            rootPath: options["--root"]
+        ))
+    case "status" where rest.isEmpty:
+        try writeJSON(try RemoteDispatch.workerStatus())
+    case "uninstall" where rest.isEmpty:
+        try writeJSON(try RemoteDispatch.workerUninstall())
+    default:
+        throw WatchError(help)
+    }
+}
+
+private func targetPairCommand(_ arguments: [String]) throws {
+    var pairCode: String? = nil
+    var options: [String: String] = [:]
+    var it = arguments.makeIterator()
+    while let token = it.next() {
+        if !token.hasPrefix("--") {
+            guard pairCode == nil else { throw WatchError("多余的位置参数：\(token)") }
+            pairCode = token
+            continue
+        }
+        let pair = token.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+        guard let first = pair.first else { throw WatchError(help) }
+        let key = String(first)
+        guard ["--name", "--slots", "--tags"].contains(key) else {
+            throw WatchError("未知 pair 参数：\(key)")
+        }
+        guard let value = pair.count == 2 ? String(pair[1]) : it.next(), !value.isEmpty else {
+            throw WatchError("参数缺少取值：\(key)")
+        }
+        options[key] = value
+    }
+    guard let code = pairCode, !code.isEmpty else {
+        throw WatchError("缺少配对码 <PAIR_CODE>")
+    }
+    guard let name = options["--name"], !name.isEmpty else {
+        throw WatchError("配对需要指定节点别名 --name <ALIAS>")
+    }
+    let slots = options["--slots"].flatMap(Int.init)
+    if options["--slots"] != nil && (slots == nil || slots! <= 0) {
+        throw WatchError("无效的 --slots，需要正整数")
+    }
+    let receipt = try RemoteDispatch.targetPair(
+        pairCode: code,
+        alias: name,
+        slotsOverride: slots,
+        tagsOverride: parseTags(options["--tags"])
+    )
+    try writeJSON(receipt)
+}
+
+private func targetCommand(_ arguments: [String]) throws {
+    guard let sub = arguments.first else { throw WatchError(help) }
+    let rest = Array(arguments.dropFirst())
+    switch sub {
+    case "pair":
+        try targetPairCommand(rest)
+    case "remove" where rest.count == 1:
+        try writeJSON(try TargetsRegistry.remove(name: rest[0]))
+    default:
+        throw WatchError(help)
+    }
 }
 
 private func writeJSON(_ object: Any) throws {
@@ -113,7 +313,25 @@ do {
         let items = try OddjobCollector().collect()
         try writeJSON(items.filter { args.count == 2 || $0.status.isActiveOrNeedsAttention }.map(row))
     case "status" where args.count == 2:
-        try writeJSON(row(try OddjobCollector().job(at: AgentJob(args[1]).dir)))
+        let job = AgentJob(args[1])
+        try? RemoteDispatch.reconcileIfNeeded(job)
+        try writeJSON(row(try OddjobCollector().job(at: job.dir)))
+    case "targets" where args.count == 1:
+        try writeJSON(try TargetsRegistry.listWithHealth())
+    case "pair":
+        try targetPairCommand(Array(args.dropFirst()))
+    case "target":
+        try targetCommand(Array(args.dropFirst()))
+    case "worker":
+        try workerCommand(Array(args.dropFirst()))
+    case "worker-serve":
+        try workerServe(Array(args.dropFirst()))
+    case "relay-serve":
+        try relayServe(Array(args.dropFirst()))
+    case "remote-rpc" where args.count >= 2:
+        var rootPath: String? = nil
+        if args.count == 4 && args[2] == "--root" { rootPath = args[3] }
+        try writeJSON(try RemoteDispatch.handleStdioRPC(op: args[1], rootPath: rootPath))
     case "wait" where args.count >= 2:
         var waitArgs = Array(args.dropFirst())
         var brief = false

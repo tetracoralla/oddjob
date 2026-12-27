@@ -1422,8 +1422,11 @@ public final class OddjobCollector: @unchecked Sendable {
     }
 
     private static func inferPipelineName(jobDir: URL, meta: [String: Any]) -> String? {
-        guard let repo = meta["repo"] as? String, !repo.isEmpty else { return nil }
-        return URL(fileURLWithPath: repo).lastPathComponent
+        let base = (meta["repo"] as? String).flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0).lastPathComponent }
+        if let target = (meta["target"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !target.isEmpty {
+            return base.map { "\($0) · 远端 \(target)" } ?? "远端 \(target)"
+        }
+        return base
     }
 
     private static func latestJobTouchTimestamp(jobDir: URL, worktree: String, isRunning: Bool) -> Double? {

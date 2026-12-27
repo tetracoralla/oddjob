@@ -15,6 +15,7 @@ if [ "$(plutil -extract CFBundleIdentifier raw "$DEV/Contents/Info.plist")" != d
 fi
 codesign --verify --deep --strict "$DEV"
 python3 "$HERE/Tests/dispatch_checks.py" "$DEV/Contents/Helpers/oddjob"
+python3 "$HERE/Tests/portable_cross_checks.py" "$DEV/Contents/Helpers/oddjob"
 
 for manifest in \
     "$HERE/plugin.json" \

@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-原生 macOS（**Swift 6 / SwiftUI，零第三方依赖**）跨异构无头 Coding Agent CLI 派单督导器与纯只读菜单栏雷达——把重活派给独立工作树里的替手（**Claude Code、Codex、DeepSeek Harness、Antigravity CLI、OpenCode、Kimi Code、MiniMax Code、ZCode**）去办，用内核 `flock` 栅栏零轮询等回执，不烧爆主会话上下文。
+原生 macOS（**Swift 6 / SwiftUI，零第三方依赖**）及零依赖跨平台 Node 22+（**Windows / Linux / macOS**，`portable/oddjob.mjs`）跨异构无头 Coding Agent CLI 派单督导器与纯只读菜单栏雷达——把重活派给本机或跨网远端（零账号 `oj1:` 配对 + `OJE1` 端到端加密，同网直连 / 自建盲中继自动切换）独立工作树里的替手（**Claude Code、Codex、DeepSeek Harness、Antigravity CLI、OpenCode、Kimi Code、MiniMax Code、ZCode**）去办，用内核 `flock` 栅栏零轮询等回执，不烧爆主会话上下文。
 
 > *Swarm it across coding CLIs — without burning 50× context or melting your Mac.*
 
@@ -70,7 +70,7 @@ Oddjob 只做三件事：
 2. **零轮询完工回传与 0-Token 机械门自愈**：用操作系统内核 `flock` 文件锁实现多任务栅栏 `wait` 与紧凑回执 `wait --brief`，并内置 `--verify` 自动验收与原会话热续自愈，避免主会话频繁冷唤醒。
 3. **纯只读菜单栏与桌面观察窗**：聚合派单记录与本机 `ps` 进程树，只在有任务运行时显示菜单栏计数，不放人为干预按钮，不估算或展示 Token 用量——任务重试、停止与归档全部交由发起端 Agent 通过 CLI 决断。
 
-**明确不做**：不提供 API 中转代理、不托管或改写各客户端的本地配置、不介入终端交互审批、不做跨平台移植，也不托管桌面 GUI 会话。
+**明确不做**：不提供 API 中转代理、不托管或改写各客户端的本地配置、不介入终端交互审批、不依赖第三方账号组网，也不托管桌面 GUI 会话。
 
 ---
 
@@ -128,6 +128,32 @@ Oddjob 只做三件事：
 - `oddjob ack JOB_DIR|JOB_ID|--all`：消警归档已结束的异常或未领任务（移除对应独立工作树也会自动归档）
 - `oddjob wait-idle [--fail-if-busy]`：等待全部派单与回调空闲（`--install` 热升级默认门禁）
 - `oddjob retry JOB_DIR`：仅在回执确认失败且允许安全重发时手动补发回调
+
+---
+
+## 零账号 E2EE 跨网派单与 Windows / Linux 跨平台运行
+
+Oddjob 支持局域网直连或跨公网 NAT 异地派单，全程**零第三方账号**：
+
+- **零账号配对（`oj1:`）与 `OJE1` 端到端加密**：每台设备本地生成 Ed25519 + X25519 设备身份（`identity.json`），通过一次性 `oj1:` 配对码完成抗中间人公私钥认主；所有 RPC、Git bundle、日志与产物均走 `OJE1` 二进制加密信封。
+- **同网直连 → 盲中继双路自动切换**：客户端优先直连私网地址（对私网 IP 与 `.local` 自动绕过系统代理），离线或跨网时自动回退至自建盲中继（`oddjob relay-serve --bind HOST:PORT`）。中继仅转发密文与自证明 Ed25519 轮询签名，不存明文或账号。
+- **跨平台运行时（`portable/oddjob.mjs`）**：Windows、Linux（及无头 macOS）可直接使用零依赖 Node 22+ 脚本（`node portable/oddjob.mjs ...` 或通过 npm 安装 `oddjob-portable`），与 macOS Swift 版共用同一线级协议。状态目录在 POSIX 默认为 `~/.local/state/oddjob`，Windows 默认为 `%LOCALAPPDATA%\Oddjob`（均支持 `ODDJOB_HOME` 覆盖）。
+
+```sh
+# 1. 在远端执行机（macOS Swift CLI，或 Windows/Linux 运行 node portable/oddjob.mjs）：
+oddjob worker install --bind private:47621 --relay https://relay.example.com --slots 2 --tags linux,gpu
+oddjob worker pair --relay https://relay.example.com --tags linux,gpu
+
+# 2. 在本地发起机（粘贴一次性 oj1:... 配对码）：
+oddjob target pair "oj1:..." --name gpu-box   # 也可简写为 oddjob pair "oj1:..." --name gpu-box
+oddjob targets                                 # 查看在线状态、可用执行器与当前链路（lan / relay）
+
+# 3. 跨机派单（Git bundle 增量同步，远端执行并跑 --verify，完工提交自动拉回本地工作树）：
+oddjob launch --job-id "$JOB_ID" --repo "$REPO" --new-worktree --prompt-file "$PROMPT" \
+  --target gpu-box --runner codex --verify "./scripts/check.sh" --return-to wait
+```
+
+更多远端命令：`oddjob worker status`、`oddjob worker uninstall`、`oddjob target remove <NAME>`、`oddjob worker-serve [--bind private:47621|none] [--relay URL]`、`oddjob relay-serve [--bind HOST:PORT]`。
 
 ---
 

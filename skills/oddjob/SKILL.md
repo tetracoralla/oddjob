@@ -1,6 +1,6 @@
 ---
 name: oddjob
-description: "Dispatch, wait on, inspect, or cancel background coding tasks across heterogeneous macOS coding CLIs (codex, claude, dsh, agy, opencode, kimi, mcode, zcode) in isolated Git worktrees using Oddjob with zero-polling flock barriers and 0-token --verify repair. Load only when the user asks to dispatch across CLIs, approves a dispatch suggestion, checks job status, or cancels a job."
+description: "Dispatch, wait on, inspect, or cancel background coding tasks locally or across networks (zero-account E2EE pairing & Windows/Linux portable runtime) across heterogeneous coding CLIs (codex, claude, dsh, agy, opencode, kimi, mcode, zcode) in isolated Git worktrees using Oddjob with zero-polling flock barriers and 0-token --verify repair. Load only when the user asks to dispatch across CLIs, approves a dispatch suggestion, checks job status, or cancels a job."
 ---
 
 # Oddjob Cross-Shell Dispatch & Context-Preservation Skill
@@ -56,6 +56,12 @@ Key commands & flags:
   - Single job status: `~/.local/bin/oddjob status "$JOB_DIR"`
   - Clean cancel (reaps full process group, returns exit 130 to `wait`, no push callback): `~/.local/bin/oddjob cancel "$JOB_DIR"` (or `$JOB_ID`)
   - Acknowledge finished/failed job: `~/.local/bin/oddjob ack "$JOB_DIR"` (`$JOB_ID` or `--all`; removing a dedicated worktree also auto-archives)
+- **Zero-account E2EE cross-network dispatch (`--target`) & Windows/Linux portable runtime (`portable/oddjob.mjs`)**:
+  - Worker setup: `oddjob worker install [--bind private:47621] [--relay URL] [--slots N] [--tags a,b]`, `oddjob worker status`, `oddjob worker uninstall`, `oddjob worker pair [--relay URL] [--tags a,b]` (outputs an `oj1:...` pair code).
+  - Client pairing & discovery: `oddjob target pair <PAIR_CODE> --name <ALIAS>` (or `oddjob pair ...`), `oddjob targets` (shows online status, runners, and `lan`/`relay` transport), `oddjob target remove <NAME>`.
+  - Self-hosted blind relay: `oddjob relay-serve [--bind HOST:PORT]` (forwards `OJE1` ciphertext only; automatic LAN-first → blind-relay failover).
+  - Remote launch: pass `--target <ALIAS|tag:TAG>` to `oddjob launch` (Git bundle syncs automatically and commits fast-forward back into the local worktree on completion).
+  - Windows / Linux hosts run the exact same commands via `node portable/oddjob.mjs ...` (state root `%LOCALAPPDATA%\Oddjob` on Windows, `~/.local/state/oddjob` on POSIX, `ODDJOB_HOME` override).
 
 ### Supported Runners
 

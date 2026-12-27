@@ -4,6 +4,9 @@
   "description": "Oddjob cross-shell macOS coding agent CLI supervisor skill bundle for DeepSeek Harness (dsh)",
   "type": "module",
   "main": "lib/dsh-plugin.mjs",
+  "bin": {
+    "oddjob-portable": "./portable/oddjob.mjs"
+  },
   "icon": "./Resources/AppIcon.svg",
   "exports": {
     ".": "./lib/dsh-plugin.mjs",
@@ -12,6 +15,7 @@
   },
   "files": [
     "lib/dsh-plugin.mjs",
+    "portable",
     "cordis.patch.yml",
     "screenshots.json",
     "skills",

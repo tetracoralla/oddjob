@@ -24,12 +24,15 @@ private struct DispatchRecord: Codable {
     let verify_command: String?
     let verify_retries: Int
     let verify_timeout_sec: Int
+    let target: String?
+    let token_file: String?
 
     enum CodingKeys: String, CodingKey {
         case job_id, repo, worktree, primary_git_worktree, branch, base_sha
         case session_id, return_to, runner, model, effort, extra_dirs
         case skip_git_repo_check, started_at, timeout_sec
         case verify_command, verify_retries, verify_timeout_sec
+        case target, token_file
     }
 
     init(
@@ -50,7 +53,9 @@ private struct DispatchRecord: Codable {
         timeout_sec: Int? = nil,
         verify_command: String? = nil,
         verify_retries: Int = 0,
-        verify_timeout_sec: Int = 600
+        verify_timeout_sec: Int = 600,
+        target: String? = nil,
+        token_file: String? = nil
     ) {
         self.job_id = job_id
         self.repo = repo
@@ -70,6 +75,8 @@ private struct DispatchRecord: Codable {
         self.verify_command = verify_command
         self.verify_retries = verify_retries
         self.verify_timeout_sec = verify_timeout_sec
+        self.target = target
+        self.token_file = token_file
     }
 
     init(from decoder: Decoder) throws {
@@ -92,6 +99,8 @@ private struct DispatchRecord: Codable {
         verify_command = try c.decodeIfPresent(String.self, forKey: .verify_command)
         verify_retries = try c.decodeIfPresent(Int.self, forKey: .verify_retries) ?? 0
         verify_timeout_sec = try c.decodeIfPresent(Int.self, forKey: .verify_timeout_sec) ?? 600
+        target = try c.decodeIfPresent(String.self, forKey: .target)
+        token_file = try c.decodeIfPresent(String.self, forKey: .token_file)
     }
 }
 
@@ -132,7 +141,10 @@ package enum AgentDispatch {
         guard let runner = Worker(rawValue: options["--runner"] ?? "codex") else {
             throw WatchError("不支持该 --runner")
         }
-        let defaults = OddjobCollector.resolveClientDefaults(runner: runner.rawValue, home: AgentJob.home)
+        let hasRemoteTarget = !(options["--target"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let defaults: (model: String?, effort: String?) = hasRemoteTarget
+            ? (nil, nil)
+            : OddjobCollector.resolveClientDefaults(runner: runner.rawValue, home: AgentJob.home)
         let model = try runner == .agy ? required("--model") : (options["--model"] ?? defaults.model ?? "")
         let effort = options["--effort"] ?? defaults.effort ?? ""
         try runner.validate(model: model, effort: effort, extra: extra)
@@ -190,7 +202,17 @@ package enum AgentDispatch {
         } else {
             verifyTimeoutSec = 600
         }
-        _ = try runner.command()
+        let targetSpec = options["--target"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tokenFile = options["--token-file"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        var resolvedTargetName: String? = nil
+        if let rawTarget = targetSpec, !rawTarget.isEmpty {
+            guard extra.isEmpty else { throw WatchError("远端 --target 任务暂不支持 --extra-dir") }
+            let resolved = try TargetsRegistry.resolve(rawTarget, tokenFileOverride: tokenFile)
+            resolvedTargetName = resolved.name
+        }
+        if resolvedTargetName == nil {
+            _ = try runner.command()
+        }
 
         let fm = FileManager.default
         let autoWorktreeURL: URL?
@@ -251,7 +273,8 @@ package enum AgentDispatch {
             session_id: session, return_to: route, runner: runner, model: model, effort: effort,
             extra_dirs: extraDirs, skip_git_repo_check: skipGit, started_at: Date().timeIntervalSince1970,
             timeout_sec: timeoutSec, verify_command: verifyCommand, verify_retries: verifyRetries,
-            verify_timeout_sec: verifyTimeoutSec
+            verify_timeout_sec: verifyTimeoutSec,
+            target: resolvedTargetName, token_file: tokenFile
         )
         let job = AgentJob(path.path)
         try Data(prompt.utf8).write(to: job.file("prompt.txt"), options: .atomic)
@@ -268,6 +291,9 @@ package enum AgentDispatch {
             "model": model, "effort": effort, "worktree": worktree, "branch": branch,
             "base_sha": base, "job_dir": job.dir.path, "return_to": route.rawValue,
         ]
+        if let resolvedTargetName {
+            receipt["target"] = resolvedTargetName
+        }
         if autoWorktree {
             receipt["created_worktree"] = true
         }
@@ -563,6 +589,7 @@ package enum AgentDispatch {
             throw WatchError("任务已结束")
         }
         try AgentJob.writeJSON(["cancelled_at": Date().timeIntervalSince1970], to: job.file("cancelled.json"))
+        RemoteDispatch.cancelRemoteIfPresent(job)
         terminateWorkerSubtree(job, waitForPid: true)
         _ = flock(fd, LOCK_SH)
         return ["state": "cancelled", "job_id": id, "job_dir": job.dir.path]
@@ -789,6 +816,29 @@ package enum AgentDispatch {
             try? FileManager.default.removeItem(at: job.file("phase.json"))
         }
         let started = Date()
+        if let remoteTarget = meta.target, !remoteTarget.isEmpty {
+            do {
+                try RemoteDispatch.superviseRemote(job, targetSpec: remoteTarget, tokenFile: meta.token_file)
+            } catch {
+                let failResult: [String: Any] = [
+                    "job_id": meta.job_id,
+                    "base_sha": meta.base_sha,
+                    "branch": meta.branch,
+                    "worktree": meta.worktree,
+                    "target": remoteTarget,
+                    "exit_code": -1,
+                    "error": error.localizedDescription,
+                    "elapsed_sec": (Date().timeIntervalSince(started) * 10).rounded() / 10,
+                    "finished_at": Date().timeIntervalSince1970,
+                ]
+                try? Data("远端任务失败：\(error.localizedDescription)\n".utf8).write(to: job.file("last_message.txt"), options: .atomic)
+                try AgentJob.writeJSON(failResult, to: job.file("result.json"))
+                if meta.return_to != .wait {
+                    try? job.deliver(manual: false, expectedSession: meta.session_id, expectedRoute: meta.return_to)
+                }
+            }
+            return
+        }
         let globalDeadline: Date? = meta.timeout_sec.map { started.addingTimeInterval(Double($0)) }
         var result: [String: Any] = [
             "job_id": meta.job_id, "base_sha": meta.base_sha, "branch": meta.branch, "worktree": meta.worktree

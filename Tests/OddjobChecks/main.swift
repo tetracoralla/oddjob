@@ -532,4 +532,162 @@ check(defItems.first { $0.id == "proc-9903" }?.model == "claude-opus-4-7" &&
 check(defItems.first { $0.id == "proc-9904" }?.model == "explicit-override",
       "Explicit -m on raw process must win over default")
 
+// 8. OJE1 Binary E2EE Envelope: round-trip, tampered ciphertext, wrong sender key, replay msg_id, expired timestamp
+let aliceId = DeviceIdentity.generate()
+let bobId = DeviceIdentity.generate()
+let eveId = DeviceIdentity.generate()
+let aliceSignPubRaw = try aliceId.signPubRaw()
+let bobEncPubRaw = try bobId.encPubRaw()
+let eveSignPubRaw = try eveId.signPubRaw()
+
+let reqHeader: [String: Any] = [
+    "v": 1, "kind": "req", "method": "POST", "path": "/v1/jobs", "query": ["wait": "15"]
+]
+let reqBody = Data([0x00, 0x01, 0x02, 0xfe, 0xff] + Array("binary-git-bundle-payload".utf8))
+let fixedNow: Int64 = 1_750_000_000
+let fixedMsgId = OddjobCrypto.randomBytes(16)
+
+let sealedEnv = try OJE1.seal(
+    from: aliceId,
+    toDeviceId: bobId.device_id,
+    toEncPubRaw: bobEncPubRaw,
+    header: reqHeader,
+    body: reqBody,
+    timestampSec: fixedNow,
+    msgId: fixedMsgId
+)
+check(sealedEnv.count >= 184 && Data(sealedEnv.prefix(4)) == Data("OJE1".utf8), "OJE1 header layout")
+
+let replayCache = ReplayCache(windowSec: 600)
+let opened = try OJE1.open(sealedEnv, localIdentity: bobId, replayCache: replayCache, nowSec: fixedNow + 5) { sender in
+    sender == aliceId.device_id ? aliceSignPubRaw : nil
+}
+check(opened.senderDeviceId == aliceId.device_id, "OJE1 sender_id mismatch")
+check((opened.header["method"] as? String) == "POST" && (opened.header["path"] as? String) == "/v1/jobs", "OJE1 inner header mismatch")
+check(opened.body == reqBody, "OJE1 inner binary body mismatch")
+
+// Replay of exact same msg_id must be rejected
+check((try? OJE1.open(sealedEnv, localIdentity: bobId, replayCache: replayCache, nowSec: fixedNow + 10) { sender in
+    sender == aliceId.device_id ? aliceSignPubRaw : nil
+}) == nil, "OJE1 replay msg_id must be rejected")
+
+// Tampered ciphertext byte must fail (signature check fails before AEAD)
+var tamperedCipher = sealedEnv
+tamperedCipher[tamperedCipher.count - 5] ^= 0x5a
+check((try? OJE1.open(tamperedCipher, localIdentity: bobId, replayCache: ReplayCache(), nowSec: fixedNow) { sender in
+    sender == aliceId.device_id ? aliceSignPubRaw : nil
+}) == nil, "OJE1 tampered ciphertext must be rejected")
+
+// Wrong sender key must fail
+check((try? OJE1.open(sealedEnv, localIdentity: bobId, replayCache: ReplayCache(), nowSec: fixedNow) { _ in
+    eveSignPubRaw
+}) == nil, "OJE1 wrong sender key must be rejected")
+
+// Unauthorized / unknown sender must fail
+check((try? OJE1.open(sealedEnv, localIdentity: bobId, replayCache: ReplayCache(), nowSec: fixedNow) { _ in nil }) == nil,
+      "OJE1 unknown sender must be rejected")
+
+// Wrong recipient identity must fail
+check((try? OJE1.open(sealedEnv, localIdentity: eveId, replayCache: ReplayCache(), nowSec: fixedNow) { sender in
+    sender == aliceId.device_id ? aliceSignPubRaw : nil
+}) == nil, "OJE1 wrong recipient must be rejected")
+
+// Expired timestamps (>300s past or >300s future) must fail
+check((try? OJE1.open(sealedEnv, localIdentity: bobId, replayCache: ReplayCache(), nowSec: fixedNow + 301) { sender in
+    sender == aliceId.device_id ? aliceSignPubRaw : nil
+}) == nil, "OJE1 expired past timestamp must be rejected")
+check((try? OJE1.open(sealedEnv, localIdentity: bobId, replayCache: ReplayCache(), nowSec: fixedNow - 301) { sender in
+    sender == aliceId.device_id ? aliceSignPubRaw : nil
+}) == nil, "OJE1 future timestamp skew must be rejected")
+
+// Poll auth header self-certifying Ed25519 verification
+let pollAuth = try OJE1.makePollAuthHeader(identity: bobId, timestampSec: fixedNow)
+check(OJE1.verifyPollAuthHeader(pollAuth, expectedDeviceId: bobId.device_id, nowSec: fixedNow + 10), "Valid poll auth must verify")
+check(!OJE1.verifyPollAuthHeader(pollAuth, expectedDeviceId: aliceId.device_id, nowSec: fixedNow + 10), "Poll auth with wrong device_id must fail")
+check(!OJE1.verifyPollAuthHeader(pollAuth, expectedDeviceId: bobId.device_id, nowSec: fixedNow + 305), "Expired poll auth must fail")
+
+// 9. MITM-proof oj1: pairing crypto round-trip & tampered offer / bad signature rejection
+let kPair = OddjobCrypto.randomBytes(16)
+let pairSession = try PairProtocol.deriveSession(kPair: kPair)
+check(pairSession.slotId.count == 24, "slot_id must be 24 lowercase hex chars")
+
+let pairTokenStr = try PairProtocol.encodeToken(kPair: kPair, relayURL: "https://relay.example.com", lanURLs: ["http://192.168.1.20:47621"])
+check(pairTokenStr.hasPrefix("oj1:"), "Pair token must start with oj1:")
+let decodedPairToken = try PairProtocol.decodeToken(pairTokenStr)
+check(decodedPairToken.kPair == kPair && decodedPairToken.relayURL == "https://relay.example.com" &&
+      decodedPairToken.lanURLs == ["http://192.168.1.20:47621"], "Pair token round-trip mismatch")
+
+let workerOffer = PairOffer(
+    v: 1,
+    device_id: bobId.device_id,
+    hostname: "studio-worker",
+    platform: "darwin",
+    arch: "arm64",
+    sign_pub: bobId.sign_pub,
+    enc_pub: bobId.enc_pub,
+    lan_urls: ["http://192.168.1.20:47621"],
+    relay_url: "https://relay.example.com",
+    slots: 4,
+    tags: ["macos", "arm64"]
+)
+let sealedOffer = try PairProtocol.sealOffer(workerOffer, slotId: pairSession.slotId, kOffer: pairSession.kOffer)
+let openedOffer = try PairProtocol.openOffer(sealedOffer, slotId: pairSession.slotId, kOffer: pairSession.kOffer)
+check(openedOffer.device_id == bobId.device_id && openedOffer.slots == 4 && openedOffer.hostname == "studio-worker", "PairOffer round-trip mismatch")
+
+// Tampered offer must fail AEAD authentication
+var offerRaw = OddjobCrypto.base64URLDecode(sealedOffer)!
+offerRaw[offerRaw.count - 3] ^= 0xff
+let tamperedOffer = OddjobCrypto.base64URLEncode(offerRaw)
+check((try? PairProtocol.openOffer(tamperedOffer, slotId: pairSession.slotId, kOffer: pairSession.kOffer)) == nil,
+      "Tampered PairOffer must be rejected")
+
+// Wrong slotId AAD must fail AEAD authentication
+check((try? PairProtocol.openOffer(sealedOffer, slotId: "000000000000000000000000", kOffer: pairSession.kOffer)) == nil,
+      "PairOffer opened with wrong slot AAD must be rejected")
+
+// Accept sign + seal + open round-trip + bad signature rejection
+let acceptSig = try PairProtocol.signAccept(identity: aliceId, slotId: pairSession.slotId, workerDeviceId: bobId.device_id)
+let clientAccept = PairAccept(
+    v: 1, device_id: aliceId.device_id, hostname: "air-client", platform: "darwin", arch: "arm64",
+    sign_pub: aliceId.sign_pub, enc_pub: aliceId.enc_pub, sig: acceptSig
+)
+let sealedAccept = try PairProtocol.sealAccept(clientAccept, slotId: pairSession.slotId, kAccept: pairSession.kAccept)
+let openedAccept = try PairProtocol.openAccept(sealedAccept, slotId: pairSession.slotId, expectedWorkerDeviceId: bobId.device_id, kAccept: pairSession.kAccept)
+check(openedAccept.device_id == aliceId.device_id && openedAccept.hostname == "air-client", "PairAccept round-trip mismatch")
+check((try? PairProtocol.openAccept(sealedAccept, slotId: pairSession.slotId, expectedWorkerDeviceId: eveId.device_id, kAccept: pairSession.kAccept)) == nil,
+      "PairAccept bound to wrong worker device_id must be rejected")
+
+// 10. Proxy bypass guardrail: private LAN / .local / localhost -> true; public relay / 198.18 -> false
+for bypassURL in [
+    "http://localhost:47621/v1/e2ee",
+    "http://127.0.0.1:47621/v1/e2ee",
+    "http://192.168.1.50:47621/v1/e2ee",
+    "http://10.0.0.8:47621/v1/e2ee",
+    "http://172.16.4.2:47621/v1/e2ee",
+    "http://100.64.12.34:47621/v1/e2ee",
+    "http://169.254.1.2:47621/v1/e2ee",
+    "http://mac-studio.local:47621/v1/e2ee",
+    "http://[::1]:47621/v1/e2ee",
+] {
+    check(RemoteDispatch.shouldBypassSystemProxy(url: URL(string: bypassURL)!), "Expected proxy bypass for \(bypassURL)")
+}
+for systemProxyURL in [
+    "https://relay.example.com/v1/relay/call",
+    "https://1.2.3.4:443/v1/relay/call",
+    "https://8.8.8.8/v1/health",
+    "http://198.18.0.1:47621/v1/e2ee",
+    "https://example.com/v1/relay/poll",
+] {
+    check(!RemoteDispatch.shouldBypassSystemProxy(url: URL(string: systemProxyURL)!), "Must NOT bypass system proxy for \(systemProxyURL)")
+}
+
+// Backward-compatible TargetEntry decoding (legacy Bearer + new E2EE relay-only)
+let legacyTargetJSON = Data(#"{"url":"http://127.0.0.1:47621","fallback_url":"http://100.64.0.1:47621","token_file":"/tmp/k","slots":2,"tags":["macos"]}"#.utf8)
+let legacyEntry = try JSONDecoder().decode(TargetEntry.self, from: legacyTargetJSON)
+check(legacyEntry.url == "http://127.0.0.1:47621" && legacyEntry.fallback_url == "http://100.64.0.1:47621" && legacyEntry.device_id == nil, "Legacy TargetEntry decode")
+
+let e2eeTargetJSON = Data(#"{"relay_url":"https://relay.example.com","lan_urls":[],"device_id":"\#(bobId.device_id)","sign_pub":"\#(bobId.sign_pub)","enc_pub":"\#(bobId.enc_pub)","slots":4,"tags":["linux","x64"]}"#.utf8)
+let e2eeEntry = try JSONDecoder().decode(TargetEntry.self, from: e2eeTargetJSON)
+check(e2eeEntry.url == nil && e2eeEntry.relay_url == "https://relay.example.com" && e2eeEntry.device_id == bobId.device_id, "E2EE TargetEntry decode")
+
 print("OddjobChecks PASS")

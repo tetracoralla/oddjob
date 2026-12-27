@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Native macOS (**Swift 6 / SwiftUI, zero third-party dependencies**) cross-shell headless coding agent CLI supervisor and read-only menu-bar radar. Delegate heavy work into isolated Git worktrees across heterogeneous coding CLIs (**Claude Code, Codex, DeepSeek Harness, Antigravity CLI, OpenCode, Kimi Code, MiniMax Code, ZCode**), wait with kernel-level zero-polling `flock` barriers, and auto-repair failed checks with 0 parent tokens.
+Native macOS (**Swift 6 / SwiftUI, zero third-party dependencies**) and zero-dependency cross-platform Node 22+ (**Windows / Linux / macOS**, `portable/oddjob.mjs`) cross-shell headless coding agent CLI supervisor and read-only menu-bar radar. Delegate heavy work locally or across networks with zero-account E2EE pairing (`oj1:` + `OJE1`, automatic LAN-first to blind-relay failover) into isolated Git worktrees across heterogeneous coding CLIs (**Claude Code, Codex, DeepSeek Harness, Antigravity CLI, OpenCode, Kimi Code, MiniMax Code, ZCode**), wait with kernel-level zero-polling `flock` barriers, and auto-repair failed checks with 0 parent tokens.
 
 > *Swarm it across coding CLIs — without burning 50× context or melting your Mac.*
 
@@ -126,6 +126,32 @@ State is stored under `~/.local/state/oddjob/` (override via `ODDJOB_HOME` or pe
 - `oddjob ack JOB_DIR|JOB_ID|--all` — archive finished/failed jobs
 - `oddjob wait-idle [--fail-if-busy]` — wait until all running jobs & callbacks drain (used by `--install` hot upgrades)
 - `oddjob retry JOB_DIR` — manually retry a failed push callback when safe
+
+---
+
+## Zero-Account E2EE Cross-Network Dispatch & Windows / Linux Portable Runtime
+
+Oddjob supports dispatching tasks across machines on the same LAN or behind separate NATs with **no third-party accounts**:
+
+- **Zero-account pairing (`oj1:`) & `OJE1` E2EE**: Each device generates a local Ed25519 + X25519 identity (`identity.json`). Pairing uses an ephemeral `oj1:` code with HKDF-derived keys and Ed25519 acceptance signatures; all RPCs, Git bundles, logs, and artifacts travel inside authenticated `OJE1` binary envelopes.
+- **Dual-path LAN → Blind Relay failover**: Clients try private LAN endpoints first (bypassing system proxies on private IPs / `.local`) and automatically fail over to a self-hosted blind relay (`oddjob relay-serve --bind HOST:PORT`) when off-LAN. The relay sees only ciphertext and self-certifying Ed25519 poll headers.
+- **Cross-platform (`portable/oddjob.mjs`)**: Windows and Linux (and headless macOS) machines can run the zero-dependency Node 22+ runtime (`node portable/oddjob.mjs ...`, or `oddjob-portable` via npm) speaking the exact same wire protocol as the Swift binary. State defaults to `~/.local/state/oddjob` on POSIX and `%LOCALAPPDATA%\Oddjob` on Windows (`ODDJOB_HOME` overrides both).
+
+```sh
+# 1. On the worker machine (macOS Swift CLI, or Windows/Linux via `node portable/oddjob.mjs`):
+oddjob worker install --bind private:47621 --relay https://relay.example.com --slots 2 --tags linux,gpu
+oddjob worker pair --relay https://relay.example.com --tags linux,gpu
+
+# 2. On the client machine (paste the oj1:... pair code once):
+oddjob target pair "oj1:..." --name gpu-box   # or shorthand: oddjob pair "oj1:..." --name gpu-box
+oddjob targets                                 # check online status, runners & active transport (lan/relay)
+
+# 3. Dispatch remotely (Git bundle syncs out, worker runs + verifies, commits fast-forward into local worktree):
+oddjob launch --job-id "$JOB_ID" --repo "$REPO" --new-worktree --prompt-file "$PROMPT" \
+  --target gpu-box --runner codex --verify "./scripts/check.sh" --return-to wait
+```
+
+Additional remote commands: `oddjob worker status`, `oddjob worker uninstall`, `oddjob target remove <NAME>`, `oddjob worker-serve [--bind private:47621|none] [--relay URL]`, and `oddjob relay-serve [--bind HOST:PORT]`.
 
 ---
 

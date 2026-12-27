@@ -45,7 +45,13 @@ if tool == "opencode" and args[0] == "api":
 assert not any(k.startswith("OPENCODE") for k in os.environ)
 assert not any(k.startswith("ANTIGRAVITY_") for k in os.environ)
 assert all(k not in os.environ for k in ["CODEX_THREAD_ID","CODEX_SESSION_ID","CLAUDECODE","CLAUDE_CODE_ENTRYPOINT","CLAUDE_CODE_SESSION_ID","DSH_SESSION_ID","KIMI_CODE_SESSION_ID","AGY_CONVERSATION_ID"])
-assert os.getcwd() == str(root / "sample repo") or pathlib.Path(os.getcwd()).parent == (root / "sample repo-worktrees")
+assert os.getcwd() == str(root / "sample repo") or pathlib.Path(os.getcwd()).parent in (
+    root / "sample repo-worktrees",
+    root / "remote-worker-root/worktrees",
+    root / "portable-worker-root/worktrees",
+    root / "swift-relay-worker-root/worktrees",
+    root / "dual-worker-root/worktrees",
+)
 if tool not in ("codex", "agy"):
     (root / (tool + ".args")).write_text(json.dumps(args))
     if tool == "mcode":
@@ -149,6 +155,11 @@ if tool == "codex":
     notify = json.loads(next(a for a in args if a.startswith("notify=")).split("=", 1)[1])
     subprocess.run(notify + ['{"type":"agent-turn-complete","thread-id":"13d3fdc8-9729-497b-92f5-0000000000aa"}'], check=True)
     msg = ("Codex finished " + ("x" * 2400)) if (root / "long_msg").exists() else "Codex finished"
+    if (root / "make_file_commit").exists():
+        (pathlib.Path(os.getcwd()) / "committed.txt").write_text("from-remote\\n")
+        subprocess.run(["/usr/bin/git", "add", "committed.txt"], cwd=os.getcwd(), check=True)
+        subprocess.run(["/usr/bin/git", "-c", "user.name=Check", "-c", "user.email=check@example.invalid",
+                        "commit", "-qm", "remote codex change"], cwd=os.getcwd(), check=True)
     pathlib.Path(value("-o")).write_text(msg)
 else:
     assert tool == "agy" and value("-p") == "test-only prompt"
@@ -795,6 +806,332 @@ else:
         for p in (codex_cfg, claude_cfg, kimi_cfg):
             p.unlink(missing_ok=True)
     print("Default model config & ODDJOB_HOME checks PASS (codex/claude/kimi)")
+
+    # Remote worker-serve + --target + targets.json + tag: routing + git bundle round-trip + cancel
+    import socket as _sock
+    import urllib.request as _urlreq
+    import urllib.error as _urlerr
+
+    worker_key = root / "worker.key"
+    worker_key.write_text("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n")
+    worker_key.chmod(0o600)
+
+    # 1. Public / wildcard bind must fail closed
+    for bad_bind in ("0.0.0.0:47991", "8.8.8.8:47991"):
+        err_out = run("worker-serve", "--bind", bad_bind, "--token-file", str(worker_key), fail=True, timeout=5)
+        assert "拒绝绑定公网或通配地址" in err_out, (bad_bind, err_out)
+
+    # 2. Pick a free ephemeral loopback port and start worker-serve
+    with _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    worker_root = root / "remote-worker-root"
+    worker_env = dict(env)
+    worker_proc = subprocess.Popen(
+        [str(CLI), "worker-serve", "--bind", f"127.0.0.1:{port}", "--token-file", str(worker_key),
+         "--root", str(worker_root), "--slots", "2"],
+        env=worker_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        ready_line = worker_proc.stdout.readline().strip()
+        ready_info = json.loads(ready_line)
+        assert ready_info["status"] == "listening" and "codex" in ready_info["runners"], ready_info
+
+        # 3. Missing / wrong Bearer token must return 401
+        for hdrs in ({}, {"Authorization": "Bearer wrong-token-0000000000000000"}):
+            req = _urlreq.Request(f"http://127.0.0.1:{port}/v1/ping", headers=hdrs)
+            try:
+                _urlreq.urlopen(req, timeout=4)
+                raise AssertionError("Expected 401 unauthorized")
+            except _urlerr.HTTPError as e:
+                assert e.code == 401, e.code
+
+        # 4. targets.json + `oddjob targets`
+        targets_file = root / ".local/state/oddjob/targets.json"
+        targets_file.parent.mkdir(parents=True, exist_ok=True)
+        targets_file.write_text(json.dumps({
+            "targets": {
+                "loopback-air": {
+                    "url": f"http://127.0.0.1:{port}",
+                    "token_file": str(worker_key),
+                    "slots": 2,
+                    "tags": ["macos", "arm64", "codex"],
+                }
+            }
+        }))
+        targets_list = run("targets", timeout=6)
+        assert len(targets_list) == 1 and targets_list[0]["name"] == "loopback-air" and targets_list[0]["online"] is True, targets_list
+
+        # 5. End-to-end remote launch -> git bundle -> worker commit -> --verify -> local worktree fast-forward
+        (root / "make_file_commit").touch()
+        try:
+            rem_res = run(
+                "launch", "--job-id", "remote-e2e-1",
+                "--repo", str(root / "sample repo"), "--new-worktree",
+                "--prompt-file", str(root / "prompt.txt"),
+                "--runner", "codex", "--return-to", "wait",
+                "--target", "tag:macos",
+                "--verify", "test -f committed.txt",
+                timeout=8,
+            )
+            assert rem_res["status"] == "dispatched" and rem_res["target"] == "loopback-air", rem_res
+            rem_job = Path(rem_res["job_dir"])
+            rem_wt = Path(rem_res["worktree"])
+            rem_brief = run("wait", "--brief", str(rem_job), timeout=20)
+            assert rem_brief["exit_code"] == 0 and rem_brief["verify_status"] == "passed" and rem_brief["commits"] >= 1, rem_brief
+            assert (rem_wt / "committed.txt").read_text() == "from-remote\n", "Remote commit must be materialized into local worktree"
+            assert not (worker_root / "worktrees/remote-e2e-1").exists(), "Remote worktree should be cleaned after delivery"
+        finally:
+            (root / "make_file_commit").unlink(missing_ok=True)
+
+        # 6. Remote cancel cleanly stops remote worker job
+        (root / "hold").touch()
+        try:
+            rc_res = run(
+                "launch", "--job-id", "remote-cancel-1",
+                "--repo", str(root / "sample repo"), "--new-worktree",
+                "--prompt-file", str(root / "prompt.txt"),
+                "--runner", "codex", "--return-to", "wait",
+                "--target", "loopback-air",
+                timeout=8,
+            )
+            rc_job = Path(rc_res["job_dir"])
+            wait_for(lambda: (rc_job / "remote_state.json").exists(), timeout=10)
+            cancel_out = run("cancel", str(rc_job), timeout=15)
+            assert cancel_out["state"] == "cancelled", cancel_out
+        finally:
+            (root / "hold").unlink(missing_ok=True)
+    finally:
+        worker_proc.terminate()
+        try:
+            worker_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            worker_proc.kill()
+    print("Remote worker-serve & --target E2E checks PASS (private bind guard, 401 auth, tag: routing, git bundle round-trip, cancel)")
+
+    # Cross-language E2EE + Blind Relay + Dual-Path Failover E2E (Swift <-> Node 22 Portable)
+    portable_cli = Path(__file__).resolve().parents[1] / "portable" / "oddjob.mjs"
+    node_bin = shutil.which("node")
+    assert portable_cli.is_file() and node_bin, (portable_cli, node_bin)
+
+    def spawn_ready(cmd, cmd_env):
+        p = subprocess.Popen(cmd, env=cmd_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        line = p.stdout.readline().strip()
+        if not line:
+            err = p.stderr.read()
+            p.kill()
+            raise AssertionError(f"Process exited before ready: {cmd}\nstderr={err}")
+        return p, json.loads(line)
+
+    def stop_proc(p):
+        if p is None:
+            return
+        p.terminate()
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait(timeout=5)
+
+    def run_cmd(cmd, cmd_env, timeout=15):
+        proc = subprocess.run(cmd, env=cmd_env, capture_output=True, text=True, timeout=timeout)
+        assert proc.returncode == 0, (cmd, proc.returncode, proc.stdout, proc.stderr)
+        return json.loads(proc.stdout)
+
+    # A. Swift Client <-> Node Blind Relay <-> Node Portable Worker (relay-only, behind NAT)
+    node_relay_env = {**env, "PATH": f"{Path(node_bin).parent}:{env['PATH']}"}
+    node_worker_home = root / "portable-worker-home"
+    node_worker_root = root / "portable-worker-root"
+    node_worker_env = {**node_relay_env, "ODDJOB_HOME": str(node_worker_home)}
+    swift_client_home = root / "swift-client-home"
+    swift_client_env = {**env, "ODDJOB_HOME": str(swift_client_home)}
+
+    node_relay, nr_info = spawn_ready([node_bin, str(portable_cli), "relay-serve", "--bind", "127.0.0.1:0"], node_relay_env)
+    node_worker = None
+    try:
+        node_relay_url = f"http://127.0.0.1:{nr_info['port']}"
+        node_worker, nw_info = spawn_ready(
+            [node_bin, str(portable_cli), "worker-serve", "--bind", "none", "--relay", node_relay_url,
+             "--root", str(node_worker_root), "--slots", "2"],
+            node_worker_env,
+        )
+        assert nw_info["status"] == "listening", nw_info
+
+        # Pair Node worker -> Swift client over Node blind relay
+        wp = subprocess.Popen(
+            [node_bin, str(portable_cli), "worker", "pair", "--relay", node_relay_url,
+             "--lan-url", "none", "--tags", "portable,linux-sim", "--ttl", "60"],
+            env=node_worker_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        wp_wait = json.loads(wp.stdout.readline().strip())
+        assert wp_wait["status"] == "waiting" and wp_wait["pair_code"].startswith("oj1:"), wp_wait
+        sp_res = run_cmd(
+            [str(CLI), "target", "pair", wp_wait["pair_code"], "--name", "portable-node"],
+            swift_client_env, timeout=15,
+        )
+        assert sp_res.get("name") == "portable-node" or sp_res.get("status") == "paired", sp_res
+        wp_out, wp_err = wp.communicate(timeout=15)
+        assert wp.returncode == 0, wp_err
+        assert json.loads(wp_out.strip())["status"] == "paired", wp_out
+
+        # Targets reports online + transport == relay
+        t_list = run_cmd([str(CLI), "targets"], swift_client_env, timeout=10)
+        t_node = next(x for x in t_list if x["name"] == "portable-node")
+        assert t_node["online"] is True and t_node["transport"] == "relay", t_node
+
+        # Full E2EE git bundle round-trip + --verify over Node relay -> Node worker
+        (root / "make_file_commit").touch()
+        try:
+            x1_res = run_cmd(
+                [str(CLI), "launch", "--job-id", "cross-swift-to-node",
+                 "--repo", str(root / "sample repo"), "--new-worktree",
+                 "--prompt-file", str(root / "prompt.txt"),
+                 "--runner", "codex", "--return-to", "wait",
+                 "--target", "portable-node",
+                 "--verify", "test -f committed.txt"],
+                swift_client_env, timeout=10,
+            )
+            x1_wt = Path(x1_res["worktree"])
+            x1_brief = run_cmd([str(CLI), "wait", "--brief", x1_res["job_dir"]], swift_client_env, timeout=30)
+            assert x1_brief["exit_code"] == 0 and x1_brief["verify_status"] == "passed" and x1_brief["commits"] >= 1, x1_brief
+            assert (x1_wt / "committed.txt").read_text() == "from-remote\n"
+            assert not (node_worker_root / "worktrees/cross-swift-to-node").exists()
+        finally:
+            (root / "make_file_commit").unlink(missing_ok=True)
+
+        # Remote cancel over blind relay
+        (root / "hold").touch()
+        try:
+            xc_res = run_cmd(
+                [str(CLI), "launch", "--job-id", "cross-swift-cancel",
+                 "--repo", str(root / "sample repo"), "--new-worktree",
+                 "--prompt-file", str(root / "prompt.txt"),
+                 "--runner", "codex", "--return-to", "wait",
+                 "--target", "portable-node"],
+                swift_client_env, timeout=10,
+            )
+            xc_job = Path(xc_res["job_dir"])
+            wait_for(lambda: (xc_job / "remote_state.json").exists(), timeout=15)
+            xc_out = run_cmd([str(CLI), "cancel", str(xc_job)], swift_client_env, timeout=20)
+            assert xc_out["state"] == "cancelled", xc_out
+        finally:
+            (root / "hold").unlink(missing_ok=True)
+    finally:
+        stop_proc(node_worker)
+        stop_proc(node_relay)
+
+    # B. Node Portable Client <-> Swift Blind Relay <-> Swift Worker (relay-only)
+    # C. Dual-Path Failover: Swift Client <-> Swift Worker (LAN direct -> stop LAN -> relay failover)
+    swift_relay, sr_info = spawn_ready([str(CLI), "relay-serve", "--bind", "127.0.0.1:0"], env)
+    swift_relay_worker = None
+    dual_worker = None
+    try:
+        swift_relay_url = f"http://127.0.0.1:{sr_info['port']}"
+        sw_home = root / "swift-relay-worker-home"
+        sw_root = root / "swift-relay-worker-root"
+        sw_env = {**env, "ODDJOB_HOME": str(sw_home)}
+        nc_home = root / "node-client-home"
+        nc_env = {**node_relay_env, "ODDJOB_HOME": str(nc_home)}
+
+        swift_relay_worker, sw_info = spawn_ready(
+            [str(CLI), "worker-serve", "--bind", "none", "--relay", swift_relay_url,
+             "--root", str(sw_root), "--slots", "2"],
+            sw_env,
+        )
+        assert sw_info["status"] == "listening", sw_info
+
+        # Pair Swift worker -> Node portable client over Swift blind relay
+        swp = subprocess.Popen(
+            [str(CLI), "worker", "pair", "--relay", swift_relay_url, "--lan-url", "none", "--ttl", "60"],
+            env=sw_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        swp_wait = json.loads(swp.stdout.readline().strip())
+        assert swp_wait["status"] == "waiting" and swp_wait["pair_code"].startswith("oj1:"), swp_wait
+        np_res = run_cmd(
+            [node_bin, str(portable_cli), "target", "pair", swp_wait["pair_code"], "--name", "swift-mac"],
+            nc_env, timeout=15,
+        )
+        assert np_res.get("name") == "swift-mac" or np_res.get("status") == "paired", np_res
+        swp_out, swp_err = swp.communicate(timeout=15)
+        assert swp.returncode == 0, swp_err
+        assert json.loads(swp_out.strip())["status"] == "paired", swp_out
+
+        nt_list = run_cmd([node_bin, str(portable_cli), "targets"], nc_env, timeout=10)
+        t_sw = next(x for x in nt_list if x["name"] == "swift-mac")
+        assert t_sw["online"] is True and t_sw["transport"] == "relay", t_sw
+
+        (root / "make_file_commit").touch()
+        try:
+            x2_res = run_cmd(
+                [node_bin, str(portable_cli), "launch", "--job-id", "cross-node-to-swift",
+                 "--repo", str(root / "sample repo"), "--new-worktree",
+                 "--prompt-file", str(root / "prompt.txt"),
+                 "--runner", "codex", "--return-to", "wait",
+                 "--target", "swift-mac",
+                 "--verify", "test -f committed.txt"],
+                nc_env, timeout=10,
+            )
+            x2_wt = Path(x2_res["worktree"])
+            x2_brief = run_cmd([node_bin, str(portable_cli), "wait", "--brief", x2_res["job_dir"]], nc_env, timeout=30)
+            assert x2_brief["exit_code"] == 0 and x2_brief["verify_status"] == "passed" and x2_brief["commits"] >= 1, x2_brief
+            assert (x2_wt / "committed.txt").read_text() == "from-remote\n"
+        finally:
+            (root / "make_file_commit").unlink(missing_ok=True)
+
+        # C. Dual-path LAN -> Relay automatic failover with zero re-pairing
+        dual_home = root / "dual-worker-home"
+        dual_root = root / "dual-worker-root"
+        dual_env = {**env, "ODDJOB_HOME": str(dual_home)}
+        dual_worker, dw_info = spawn_ready(
+            [str(CLI), "worker-serve", "--bind", "127.0.0.1:0", "--relay", swift_relay_url,
+             "--root", str(dual_root), "--slots", "2"],
+            dual_env,
+        )
+        dw_lan_url = f"http://127.0.0.1:{dw_info['port']}"
+        dwp = subprocess.Popen(
+            [str(CLI), "worker", "pair", "--relay", swift_relay_url, "--lan-url", dw_lan_url, "--ttl", "60"],
+            env=dual_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        dwp_wait = json.loads(dwp.stdout.readline().strip())
+        run_cmd([str(CLI), "pair", dwp_wait["pair_code"], "--name", "dual-air"], swift_client_env, timeout=15)
+        dwp_out, dwp_err = dwp.communicate(timeout=15)
+        assert dwp.returncode == 0, dwp_err
+
+        dt1 = next(x for x in run_cmd([str(CLI), "targets"], swift_client_env, timeout=10) if x["name"] == "dual-air")
+        assert dt1["online"] is True and dt1["transport"] == "lan", dt1
+
+        # Simulate moving worker off LAN onto remote network (same identity, --bind none --relay only)
+        stop_proc(dual_worker)
+        dual_worker, _ = spawn_ready(
+            [str(CLI), "worker-serve", "--bind", "none", "--relay", swift_relay_url,
+             "--root", str(dual_root), "--slots", "2"],
+            dual_env,
+        )
+        dt2 = next(x for x in run_cmd([str(CLI), "targets"], swift_client_env, timeout=12) if x["name"] == "dual-air")
+        assert dt2["online"] is True and dt2["transport"] == "relay", dt2
+
+        (root / "make_file_commit").touch()
+        try:
+            x3_res = run_cmd(
+                [str(CLI), "launch", "--job-id", "cross-dual-failover",
+                 "--repo", str(root / "sample repo"), "--new-worktree",
+                 "--prompt-file", str(root / "prompt.txt"),
+                 "--runner", "codex", "--return-to", "wait",
+                 "--target", "dual-air",
+                 "--verify", "test -f committed.txt"],
+                swift_client_env, timeout=10,
+            )
+            x3_brief = run_cmd([str(CLI), "wait", "--brief", x3_res["job_dir"]], swift_client_env, timeout=30)
+            assert x3_brief["exit_code"] == 0 and x3_brief["verify_status"] == "passed" and x3_brief["commits"] >= 1, x3_brief
+            assert (Path(x3_res["worktree"]) / "committed.txt").read_text() == "from-remote\n"
+        finally:
+            (root / "make_file_commit").unlink(missing_ok=True)
+    finally:
+        stop_proc(dual_worker)
+        stop_proc(swift_relay_worker)
+        stop_proc(swift_relay)
+    print("Cross-language E2EE & Dual-Path Failover E2E checks PASS (Swift<->Node relay round-trip, cancel, LAN->Relay failover)")
 
 
 if __name__ == "__main__":
