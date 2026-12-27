@@ -43,4 +43,60 @@ enum Worker: String, Codable {
             throw WatchError("\(name) 不支持 --extra-dir")
         }
     }
+
+    func normalizeModel(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard self == .codex, !trimmed.isEmpty else { return trimmed }
+        if trimmed.wholeMatch(of: /\d+(?:\.\d+)?-[A-Za-z0-9._-]+/) != nil {
+            return "gpt-\(trimmed)"
+        }
+        return trimmed
+    }
+
+    func normalizeSpeed(_ raw: String) throws -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.isEmpty { return "" }
+        guard self == .codex else {
+            throw WatchError("\(name) 不支持 --speed")
+        }
+        switch trimmed {
+        case "fast", "priority":
+            return "priority"
+        case "standard", "default":
+            return "default"
+        default:
+            throw WatchError("无效的 --speed，仅支持 fast 或 standard")
+        }
+    }
+
+    static func validateCollectPatterns(_ patterns: [String]) throws -> [String] {
+        var out: [String] = []
+        for raw in patterns {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                throw WatchError("无效的 --collect 规则：不能为空")
+            }
+            if trimmed.hasPrefix("/") || trimmed.hasPrefix("\\") || trimmed.hasPrefix("~") {
+                throw WatchError("无效的 --collect 规则（必须为相对路径）：\(trimmed)")
+            }
+            if trimmed.count >= 2 {
+                let first = trimmed[trimmed.startIndex]
+                let second = trimmed[trimmed.index(after: trimmed.startIndex)]
+                if first.isASCII && first.isLetter && second == ":" {
+                    throw WatchError("无效的 --collect 规则（禁止盘符路径）：\(trimmed)")
+                }
+            }
+            let normalized = trimmed.replacingOccurrences(of: "\\", with: "/")
+            let parts = normalized.split(separator: "/", omittingEmptySubsequences: false)
+            if parts.contains(where: { $0 == ".." }) {
+                throw WatchError("无效的 --collect 规则（禁止 .. 越界）：\(trimmed)")
+            }
+            let cleaned = normalized.hasPrefix("./") ? String(normalized.dropFirst(2)) : normalized
+            guard !cleaned.isEmpty else {
+                throw WatchError("无效的 --collect 规则：\(trimmed)")
+            }
+            out.append(cleaned)
+        }
+        return out
+    }
 }

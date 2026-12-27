@@ -1632,7 +1632,144 @@ package enum RemoteDispatch {
     static let allowedArtifacts: Set<String> = [
         "changes.bundle", "changes.diff", "uncommitted.patch",
         "verify.log", "last_message.txt", "codex_stderr.log",
+        "deliverables.json",
     ]
+
+    static let deliverableChunkBytes: Int = 8 * 1024 * 1024
+    static let maxDeliverablesTotalBytes: Int = 512 * 1024 * 1024
+
+    static func isAllowedArtifactName(_ name: String) -> Bool {
+        if allowedArtifacts.contains(name) { return true }
+        return name.wholeMatch(of: /deliverables\.part\d{4}/) != nil
+    }
+
+    static func isSafeRelativePosixPath(_ rel: String) -> Bool {
+        guard !rel.isEmpty, !rel.hasPrefix("/"), !rel.contains("\\"), !rel.contains("\0") else { return false }
+        if rel.count >= 2 {
+            let first = rel[rel.startIndex]
+            let second = rel[rel.index(after: rel.startIndex)]
+            if first.isASCII && first.isLetter && second == ":" { return false }
+        }
+        let parts = rel.split(separator: "/", omittingEmptySubsequences: false)
+        for p in parts {
+            if p.isEmpty || p == "." || p == ".." { return false }
+        }
+        return true
+    }
+
+    private static func globToRegex(_ pattern: String) -> NSRegularExpression? {
+        let norm = pattern.replacingOccurrences(of: "\\", with: "/")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !norm.isEmpty else { return nil }
+        var regex = "^"
+        var i = norm.startIndex
+        while i < norm.endIndex {
+            let ch = norm[i]
+            if ch == "*" {
+                let next = norm.index(after: i)
+                if next < norm.endIndex && norm[next] == "*" {
+                    let after = norm.index(after: next)
+                    if after < norm.endIndex && norm[after] == "/" {
+                        regex += "(?:.*/)?"
+                        i = norm.index(after: after)
+                        continue
+                    } else {
+                        regex += ".*"
+                        i = after
+                        continue
+                    }
+                } else {
+                    regex += "[^/]*"
+                }
+            } else if ch == "?" {
+                regex += "[^/]"
+            } else {
+                regex += NSRegularExpression.escapedPattern(for: String(ch))
+            }
+            i = norm.index(after: i)
+        }
+        regex += "$"
+        return try? NSRegularExpression(pattern: regex)
+    }
+
+    private static func matchesCollectPattern(_ relPath: String, pattern: String) -> Bool {
+        let clean = pattern.replacingOccurrences(of: "\\", with: "/")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !clean.isEmpty else { return false }
+        if !clean.contains("*") && !clean.contains("?") {
+            return relPath == clean || relPath.hasPrefix(clean + "/")
+        }
+        guard let re = globToRegex(clean) else { return false }
+        let range = NSRange(relPath.startIndex..<relPath.endIndex, in: relPath)
+        return re.firstMatch(in: relPath, range: range) != nil
+    }
+
+    private static func isSymlinkPath(_ path: String) -> Bool {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return false }
+        return (st.st_mode & S_IFMT) == S_IFLNK
+    }
+
+    private static func collectRegularFilesNoSymlink(
+        rootDir: URL,
+        filter: ((String) -> Bool)? = nil
+    ) -> [(relPath: String, fileURL: URL)] {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: rootDir.path) else { return [] }
+        let realRoot = rootDir.standardizedFileURL.resolvingSymlinksInPath().path
+        var results: [(String, URL)] = []
+
+        func walk(_ currentDir: URL, relPrefix: String) {
+            guard !isSymlinkPath(currentDir.path) else { return }
+            guard let items = try? fm.contentsOfDirectory(atPath: currentDir.path) else { return }
+            for name in items.sorted() {
+                if relPrefix.isEmpty && name == ".git" { continue }
+                let childURL = currentDir.appendingPathComponent(name)
+                var st = stat()
+                guard lstat(childURL.path, &st) == 0 else { continue }
+                let ftype = st.st_mode & S_IFMT
+                if ftype == S_IFLNK { continue }
+                let rel = relPrefix.isEmpty ? name : "\(relPrefix)/\(name)"
+                if ftype == S_IFDIR {
+                    walk(childURL, relPrefix: rel)
+                } else if ftype == S_IFREG {
+                    let resolved = childURL.standardizedFileURL.resolvingSymlinksInPath().path
+                    guard resolved.hasPrefix(realRoot + "/") else { continue }
+                    if let filter, !filter(rel) { continue }
+                    results.append((rel, childURL))
+                }
+            }
+        }
+        walk(rootDir, relPrefix: "")
+        return results
+    }
+
+    private static func writeFileSafeNoSymlink(data: Data, under rootDir: URL, relPath: String) throws {
+        guard isSafeRelativePosixPath(relPath) else {
+            throw WatchError("拒绝写入非法产物路径：\(relPath)")
+        }
+        let fm = FileManager.default
+        try fm.createDirectory(at: rootDir, withIntermediateDirectories: true)
+        let parts = relPath.split(separator: "/").map(String.init)
+        var cur = rootDir
+        for dirPart in parts.dropLast() {
+            cur = cur.appendingPathComponent(dirPart, isDirectory: true)
+            if fm.fileExists(atPath: cur.path) {
+                guard !isSymlinkPath(cur.path) else {
+                    throw WatchError("拒绝穿透符号链接目录写入产物：\(relPath)")
+                }
+            } else {
+                try fm.createDirectory(at: cur, withIntermediateDirectories: false)
+            }
+        }
+        let dest = cur.appendingPathComponent(parts.last!)
+        if fm.fileExists(atPath: dest.path) {
+            guard !isSymlinkPath(dest.path) else {
+                throw WatchError("拒绝覆盖符号链接目标：\(relPath)")
+            }
+        }
+        try data.write(to: dest, options: .atomic)
+    }
 
     static func sha256Hex(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
@@ -2252,6 +2389,7 @@ package enum RemoteDispatch {
             "runner": runner,
             "model": (meta["model"] as? String) ?? "",
             "effort": (meta["effort"] as? String) ?? "",
+            "speed": (meta["speed"] as? String) ?? "",
             "prompt": prompt,
             "skip_git_repo_check": skipGit,
             "verify_retries": (meta["verify_retries"] as? Int) ?? 0,
@@ -2259,6 +2397,14 @@ package enum RemoteDispatch {
         ]
         if let timeoutSec { submitSpec["timeout_sec"] = timeoutSec }
         if let verifyCmd = meta["verify_command"] as? String { submitSpec["verify_command"] = verifyCmd }
+        if let collectList = meta["collect"] as? [String], !collectList.isEmpty {
+            submitSpec["collect"] = collectList
+        }
+        let inputPatchURL = job.file("input.patch")
+        if FileManager.default.fileExists(atPath: inputPatchURL.path),
+           let patchData = try? Data(contentsOf: inputPatchURL), !patchData.isEmpty {
+            submitSpec["input_patch_b64"] = patchData.base64EncodedString()
+        }
 
         let specDigest = sha256Hex(try JSONSerialization.data(withJSONObject: submitSpec, options: [.sortedKeys]))
         submitSpec["spec_digest"] = specDigest
@@ -2413,10 +2559,10 @@ package enum RemoteDispatch {
             throw WatchError("未取得远端任务结果")
         }
 
-        // Download & SHA-256 verify all artifacts
+        // Download & SHA-256 verify all artifacts (including deliverables.json and deliverables.partNNNN)
         let artifacts = (payload["artifacts"] as? [[String: Any]]) ?? []
         for art in artifacts {
-            guard let name = art["name"] as? String, allowedArtifacts.contains(name) else { continue }
+            guard let name = art["name"] as? String, isAllowedArtifactName(name) else { continue }
             let expectedSha = art["sha256"] as? String
             let dl = try requestWithFailover(
                 target: target,
@@ -2424,7 +2570,7 @@ package enum RemoteDispatch {
                 sshOp: "fetch",
                 sshPayload: ["job_id": jobId, "name": name],
                 method: "GET",
-                timeoutSec: 120
+                timeoutSec: 180
             )
             guard dl.status == 200 else {
                 throw WatchError("下载远端产物 \(name) 失败（HTTP \(dl.status)）")
@@ -2441,45 +2587,160 @@ package enum RemoteDispatch {
         let worktree = (meta["primary_git_worktree"] as? String) ?? (meta["worktree"] as? String) ?? ""
         let baseSha = (meta["base_sha"] as? String) ?? ""
         let expectedBranch = (meta["branch"] as? String) ?? ""
+        let inputTreeSha = (meta["input_tree_sha"] as? String) ?? ""
         let skipGit = (meta["skip_git_repo_check"] as? Bool) ?? false
         var locallyCancelled = fm.fileExists(atPath: job.file("cancelled.json").path)
         let remoteResult = (payload["result"] as? [String: Any]) ?? [:]
         let remoteHead = (remoteResult["head_sha"] as? String) ?? ""
         let bundleURL = job.file("changes.bundle")
+        let uncommittedURL = job.file("uncommitted.patch")
+        let hasUncommittedPatch = fm.fileExists(atPath: uncommittedURL.path) &&
+            ((try? fm.attributesOfItem(atPath: uncommittedURL.path)[.size] as? NSNumber)?.intValue ?? 0) > 0
 
         var integrationError: String? = nil
-        if !skipGit && !locallyCancelled && !worktree.isEmpty && !baseSha.isEmpty && !remoteHead.isEmpty && remoteHead != baseSha {
-            guard fm.fileExists(atPath: bundleURL.path) else {
-                throw WatchError("远端任务产生新提交 \(remoteHead.prefix(8))，但缺少 changes.bundle，已保留远端工作树")
-            }
-            let remoteRef = "refs/oddjob-remote/\(jobId)"
-            _ = try runGit(worktree, ["fetch", "-f", bundleURL.path, "HEAD:\(remoteRef)"], timeout: 60)
-            let fetchedSha = try runGit(worktree, ["rev-parse", remoteRef], timeout: 15)
-            guard fetchedSha == remoteHead else {
-                throw WatchError("远端 bundle 校验失败：期望提交 \(remoteHead.prefix(8))，实际 \(fetchedSha.prefix(8))")
-            }
+        var uncommittedApplied: Bool? = nil
+        var uncommittedApplyError: String? = nil
 
+        let needsWorktreeIntegration = !skipGit && !locallyCancelled && !worktree.isEmpty && !baseSha.isEmpty &&
+            ((!remoteHead.isEmpty && remoteHead != baseSha) || hasUncommittedPatch)
+
+        if needsWorktreeIntegration {
             let localHead = try runGit(worktree, ["rev-parse", "HEAD"], timeout: 15)
             let localBranch = try runGit(worktree, ["rev-parse", "--abbrev-ref", "HEAD"], timeout: 15)
             let localDirty = try runGit(worktree, ["status", "--porcelain", "--untracked-files=all"], timeout: 15)
-            locallyCancelled = fm.fileExists(atPath: job.file("cancelled.json").path)
-            if locallyCancelled {
-                // Skip merge if cancellation arrived during fetch/checks.
-            } else if !expectedBranch.isEmpty && localBranch != expectedBranch {
-                integrationError = "本地工作树分支已切换（期望 \(expectedBranch)，当前 \(localBranch)），已保留 bundle 与 \(remoteRef) 未覆写本地改动"
-            } else if localHead != baseSha {
-                integrationError = "本地工作树 HEAD 已偏离基线（期望 \(baseSha.prefix(8))，当前 \(localHead.prefix(8))），已保留 bundle 与 \(remoteRef) 未覆写本地改动"
-            } else if !localDirty.isEmpty {
-                integrationError = "本地工作树存在未提交改动，已保留 bundle 与 \(remoteRef) 避免覆写本地文件"
-            } else {
-                do {
-                    _ = try runGit(worktree, ["merge", "--ff-only", "--no-overwrite-ignore", remoteHead], timeout: 30)
-                } catch {
-                    integrationError = "无法快进合并远端提交 \(remoteHead.prefix(8))：\(error.localizedDescription)（已保留 bundle 与 \(remoteRef)）"
+            var baselineResetAllowed = false
+            if !localDirty.isEmpty && !inputTreeSha.isEmpty {
+                if let current = try? AgentDispatch.captureDirtyDraft(in: worktree, scratchDir: job.dir),
+                   current.treeSha == inputTreeSha {
+                    baselineResetAllowed = true
+                }
+            }
+
+            if !remoteHead.isEmpty && remoteHead != baseSha {
+                guard fm.fileExists(atPath: bundleURL.path) else {
+                    throw WatchError("远端任务产生新提交 \(remoteHead.prefix(8))，但缺少 changes.bundle，已保留远端工作树")
+                }
+                let remoteRef = "refs/oddjob-remote/\(jobId)"
+                _ = try runGit(worktree, ["fetch", "-f", bundleURL.path, "HEAD:\(remoteRef)"], timeout: 60)
+                let fetchedSha = try runGit(worktree, ["rev-parse", remoteRef], timeout: 15)
+                guard fetchedSha == remoteHead else {
+                    throw WatchError("远端 bundle 校验失败：期望提交 \(remoteHead.prefix(8))，实际 \(fetchedSha.prefix(8))")
+                }
+                locallyCancelled = fm.fileExists(atPath: job.file("cancelled.json").path)
+                if locallyCancelled {
+                    // Skip merge if cancellation arrived during fetch/checks.
+                } else if !expectedBranch.isEmpty && localBranch != expectedBranch {
+                    integrationError = "本地工作树分支已切换（期望 \(expectedBranch)，当前 \(localBranch)），已保留 bundle 与 \(remoteRef) 未覆写本地改动"
+                } else if localHead != baseSha {
+                    integrationError = "本地工作树 HEAD 已偏离基线（期望 \(baseSha.prefix(8))，当前 \(localHead.prefix(8))），已保留 bundle 与 \(remoteRef) 未覆写本地改动"
+                } else if !localDirty.isEmpty && !baselineResetAllowed {
+                    integrationError = "本地工作树存在未提交改动，已保留 bundle 与 \(remoteRef) 避免覆写本地文件"
+                } else {
+                    if baselineResetAllowed {
+                        _ = try runGit(worktree, ["reset", "--hard", baseSha], timeout: 30)
+                        _ = try runGit(worktree, ["clean", "-fd"], timeout: 30)
+                    }
+                    do {
+                        _ = try runGit(worktree, ["merge", "--ff-only", "--no-overwrite-ignore", remoteHead], timeout: 30)
+                    } catch {
+                        integrationError = "无法快进合并远端提交 \(remoteHead.prefix(8))：\(error.localizedDescription)（已保留 bundle 与 \(remoteRef)）"
+                    }
+                }
+            } else if hasUncommittedPatch {
+                if !expectedBranch.isEmpty && localBranch != expectedBranch {
+                    integrationError = "本地工作树分支已切换（期望 \(expectedBranch)，当前 \(localBranch)），已保留 uncommitted.patch"
+                } else if localHead != baseSha {
+                    integrationError = "本地工作树 HEAD 已偏离基线（期望 \(baseSha.prefix(8))，当前 \(localHead.prefix(8))），已保留 uncommitted.patch"
+                } else if !localDirty.isEmpty && !baselineResetAllowed {
+                    integrationError = "本地工作树存在未提交改动，已保留 uncommitted.patch 避免覆写本地文件"
+                } else if baselineResetAllowed {
+                    _ = try runGit(worktree, ["reset", "--hard", baseSha], timeout: 30)
+                    _ = try runGit(worktree, ["clean", "-fd"], timeout: 30)
+                }
+            }
+
+            if integrationError == nil && !locallyCancelled && hasUncommittedPatch {
+                let applyRes = OddjobCollector.runCommand(
+                    executable: AgentJob.gitExecutable,
+                    args: ["-C", worktree, "apply", "--binary", "--whitespace=nowarn", uncommittedURL.path],
+                    cwd: nil,
+                    timeout: 30
+                )
+                if applyRes.exitCode == 0 {
+                    uncommittedApplied = true
+                } else {
+                    uncommittedApplied = false
+                    uncommittedApplyError = applyRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
                 }
             }
         }
         locallyCancelled = locallyCancelled || fm.fileExists(atPath: job.file("cancelled.json").path)
+
+        // Unpack verified chunked binary deliverables (if deliverables.json was downloaded)
+        var collectedFiles: [[String: Any]] = []
+        var collectedBytes = 0
+        var collectedFallbackDir: String? = nil
+        var hasOutFiles = false
+        let delivManifestURL = job.file("deliverables.json")
+        if fm.fileExists(atPath: delivManifestURL.path),
+           let manifestData = try? Data(contentsOf: delivManifestURL),
+           let manifest = (try? JSONSerialization.jsonObject(with: manifestData)) as? [String: Any],
+           let chunks = manifest["chunks"] as? [[String: Any]],
+           let files = manifest["files"] as? [[String: Any]] {
+            var combined = Data()
+            var partNames: [String] = []
+            for ch in chunks {
+                guard let cname = ch["name"] as? String, isAllowedArtifactName(cname) else {
+                    throw WatchError("deliverables.json 包含非法分块名")
+                }
+                partNames.append(cname)
+                let partData = try Data(contentsOf: job.file(cname))
+                if let expected = ch["sha256"] as? String, !expected.isEmpty {
+                    guard sha256Hex(partData) == expected else {
+                        throw WatchError("远端产物分块 \(cname) SHA-256 校验失败")
+                    }
+                }
+                combined.append(partData)
+            }
+            let outRoot = job.file("out")
+            let safeWorktreeDest: URL
+            if integrationError == nil && !locallyCancelled && !worktree.isEmpty {
+                safeWorktreeDest = URL(fileURLWithPath: worktree, isDirectory: true)
+            } else {
+                safeWorktreeDest = job.file("collected_worktree")
+                collectedFallbackDir = safeWorktreeDest.path
+            }
+            for f in files {
+                guard let scope = f["scope"] as? String,
+                      let relPath = f["path"] as? String,
+                      let size = f["size"] as? Int,
+                      let offset = f["offset"] as? Int,
+                      let expectedSha = f["sha256"] as? String,
+                      (scope == "out" || scope == "worktree"),
+                      isSafeRelativePosixPath(relPath),
+                      offset >= 0, size >= 0, offset + size <= combined.count else {
+                    throw WatchError("deliverables.json 条目无效或越界")
+                }
+                let slice = Data(combined[offset..<(offset + size)])
+                guard sha256Hex(slice) == expectedSha else {
+                    throw WatchError("远端产物 \(relPath) SHA-256 校验失败")
+                }
+                let destRoot = (scope == "out") ? outRoot : safeWorktreeDest
+                if scope == "out" { hasOutFiles = true }
+                try writeFileSafeNoSymlink(data: slice, under: destRoot, relPath: relPath)
+                collectedBytes += size
+                collectedFiles.append([
+                    "scope": scope,
+                    "path": relPath,
+                    "size": size,
+                    "sha256": expectedSha,
+                    "local_path": destRoot.appendingPathComponent(relPath).path,
+                ])
+            }
+            for cname in partNames {
+                try? fm.removeItem(at: job.file(cname))
+            }
+        }
 
         var localResult = remoteResult
         localResult["job_id"] = jobId
@@ -2496,8 +2757,24 @@ package enum RemoteDispatch {
         }
         localResult["elapsed_sec"] = (Date().timeIntervalSince(started) * 10).rounded() / 10
         localResult["finished_at"] = Date().timeIntervalSince1970
-        if fm.fileExists(atPath: job.file("uncommitted.patch").path) {
-            localResult["uncommitted_patch"] = job.file("uncommitted.patch").path
+        if fm.fileExists(atPath: uncommittedURL.path) {
+            localResult["uncommitted_patch"] = uncommittedURL.path
+        }
+        if let uncommittedApplied {
+            localResult["uncommitted_applied"] = uncommittedApplied
+        }
+        if let uncommittedApplyError, !uncommittedApplyError.isEmpty {
+            localResult["uncommitted_apply_error"] = uncommittedApplyError
+        }
+        if !collectedFiles.isEmpty {
+            localResult["collected_files"] = collectedFiles
+            localResult["collected_bytes"] = collectedBytes
+        }
+        if hasOutFiles {
+            localResult["out_dir"] = job.file("out").path
+        }
+        if let collectedFallbackDir {
+            localResult["collected_fallback_dir"] = collectedFallbackDir
         }
         if let integrationError {
             localResult["integration_conflict"] = true
@@ -2828,12 +3105,33 @@ package enum RemoteDispatch {
                             return
                         }
                         createdGitWorktree = true
+                        if let patchB64 = spec["input_patch_b64"] as? String, !patchB64.isEmpty {
+                            guard let patchData = Data(base64Encoded: patchB64), patchData.count <= 16 * 1024 * 1024 else {
+                                earlyResponse = (400, ["ok": false, "error": "invalid or oversized input_patch_b64"])
+                                return
+                            }
+                            let tmpPatch = root.appendingPathComponent("input-\(jobId).patch")
+                            try patchData.write(to: tmpPatch, options: .atomic)
+                            defer { try? FileManager.default.removeItem(at: tmpPatch) }
+                            let applyRes = OddjobCollector.runCommand(
+                                executable: AgentJob.gitExecutable,
+                                args: ["-C", wt.path, "apply", "--binary", "--whitespace=nowarn", tmpPatch.path],
+                                cwd: nil,
+                                timeout: 30
+                            )
+                            guard applyRes.exitCode == 0 else {
+                                earlyResponse = (400, ["ok": false, "error": "input_patch apply failed: \(applyRes.stderr)"])
+                                return
+                            }
+                        }
                     } else {
                         let existed = FileManager.default.fileExists(atPath: wt.path)
                         try FileManager.default.createDirectory(at: wt, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
                         createdWorktreeDir = !existed
                     }
 
+                    let rawCollect = (spec["collect"] as? [String]) ?? []
+                    let validatedCollect = try Worker.validateCollectPatterns(rawCollect)
                     try Data(prompt.utf8).write(to: promptURL, options: .atomic)
 
                     options = [
@@ -2847,6 +3145,7 @@ package enum RemoteDispatch {
                     ]
                     if let model = spec["model"] as? String, !model.isEmpty { options["--model"] = model }
                     if let effort = spec["effort"] as? String, !effort.isEmpty { options["--effort"] = effort }
+                    if let speed = spec["speed"] as? String, !speed.isEmpty { options["--speed"] = speed }
                     if let t = spec["timeout_sec"] as? Int { options["--timeout"] = "\(t)" }
                     if let vc = spec["verify_command"] as? String, !vc.isEmpty { options["--verify"] = vc }
                     if let vr = spec["verify_retries"] as? Int { options["--verify-retries"] = "\(vr)" }
@@ -2859,12 +3158,14 @@ package enum RemoteDispatch {
                         "base_sha": baseSha,
                         "worktree": wt.path,
                         "skip_git_repo_check": skipGit,
+                        "collect": validatedCollect,
                     ], to: specFile)
                 }()
                 if let earlyResponse { return earlyResponse }
                 defer { try? FileManager.default.removeItem(at: promptURL) }
 
-                _ = try AgentDispatch.launch(options, extra: [], skipGit: skipGit)
+                let rawCollect = (spec["collect"] as? [String]) ?? []
+                _ = try AgentDispatch.launch(options, extra: [], collect: rawCollect, skipGit: skipGit)
                 return (200, ["ok": true, "job_id": jobId, "state": "running"])
             } catch {
                 try? FileManager.default.removeItem(at: promptURL)
@@ -2974,8 +3275,77 @@ package enum RemoteDispatch {
                 }
             }
 
+            // Pack --collect matches and ODDJOB_OUT_DIR files into 8 MiB chunked deliverables
+            let collectPatterns = (spec["collect"] as? [String]) ?? []
+            var entries: [(scope: String, relPath: String, fileURL: URL)] = []
+            let outFiles = RemoteDispatch.collectRegularFilesNoSymlink(rootDir: runDir.appendingPathComponent("out", isDirectory: true))
+            for item in outFiles {
+                entries.append(("out", item.relPath, item.fileURL))
+            }
+            if !collectPatterns.isEmpty && !wt.isEmpty && FileManager.default.fileExists(atPath: wt) {
+                let wtFiles = RemoteDispatch.collectRegularFilesNoSymlink(
+                    rootDir: URL(fileURLWithPath: wt, isDirectory: true),
+                    filter: { rel in collectPatterns.contains { RemoteDispatch.matchesCollectPattern(rel, pattern: $0) } }
+                )
+                for item in wtFiles {
+                    entries.append(("worktree", item.relPath, item.fileURL))
+                }
+            }
+            entries.sort { ($0.scope, $0.relPath) < ($1.scope, $1.relPath) }
+
+            var extraArtifactNames: [String] = []
+            if !entries.isEmpty {
+                var blob = Data()
+                var fileMetas: [[String: Any]] = []
+                for e in entries {
+                    let fdata = try Data(contentsOf: e.fileURL)
+                    guard blob.count + fdata.count <= RemoteDispatch.maxDeliverablesTotalBytes else {
+                        throw WatchError("归集产物总大小超过 512 MiB 上限")
+                    }
+                    let offset = blob.count
+                    blob.append(fdata)
+                    fileMetas.append([
+                        "scope": e.scope,
+                        "path": e.relPath,
+                        "size": fdata.count,
+                        "sha256": sha256Hex(fdata),
+                        "offset": offset,
+                    ])
+                }
+                let chunkSize = RemoteDispatch.deliverableChunkBytes
+                var chunkMetas: [[String: Any]] = []
+                var idx = 0
+                var pos = 0
+                while pos < blob.count || (blob.isEmpty && idx == 0) {
+                    let end = min(pos + chunkSize, blob.count)
+                    let chunkData = Data(blob[pos..<end])
+                    let cname = String(format: "deliverables.part%04d", idx)
+                    try chunkData.write(to: runDir.appendingPathComponent(cname), options: .atomic)
+                    extraArtifactNames.append(cname)
+                    chunkMetas.append([
+                        "name": cname,
+                        "index": idx,
+                        "size": chunkData.count,
+                        "sha256": sha256Hex(chunkData),
+                    ])
+                    pos = end
+                    idx += 1
+                    if blob.isEmpty { break }
+                }
+                let delivManifest: [String: Any] = [
+                    "version": 1,
+                    "total_bytes": blob.count,
+                    "chunk_size": chunkSize,
+                    "chunk_count": chunkMetas.count,
+                    "chunks": chunkMetas,
+                    "files": fileMetas,
+                ]
+                try AgentJob.writeJSON(delivManifest, to: runDir.appendingPathComponent("deliverables.json"))
+            }
+
             var list: [[String: Any]] = []
-            for name in allowedArtifacts.sorted() {
+            let allNames = Array(allowedArtifacts).sorted() + extraArtifactNames
+            for name in allNames {
                 let url = runDir.appendingPathComponent(name)
                 guard FileManager.default.fileExists(atPath: url.path),
                       let data = try? Data(contentsOf: url) else { continue }
@@ -3083,7 +3453,7 @@ package enum RemoteDispatch {
         }
 
         func handleArtifact(jobId: String, name: String) -> (status: Int, data: Data?, sha256: String?) {
-            guard validJobId(jobId), allowedArtifacts.contains(name) else { return (400, nil, nil) }
+            guard validJobId(jobId), RemoteDispatch.isAllowedArtifactName(name) else { return (400, nil, nil) }
             let url = runsDir.appendingPathComponent(jobId, isDirectory: true).appendingPathComponent(name)
             guard let data = try? Data(contentsOf: url) else { return (404, nil, nil) }
             return (200, data, sha256Hex(data))

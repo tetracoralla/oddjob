@@ -40,7 +40,202 @@ const ALLOWED_ARTIFACTS = new Set([
   'verify.log',
   'last_message.txt',
   'codex_stderr.log',
+  'deliverables.json',
 ]);
+
+const DELIVERABLE_CHUNK_BYTES = 8 * 1024 * 1024;
+const MAX_DELIVERABLES_TOTAL_BYTES = 512 * 1024 * 1024;
+
+function isAllowedArtifactName(name) {
+  return typeof name === 'string' && (ALLOWED_ARTIFACTS.has(name) || /^deliverables\.part\d{4}$/.test(name));
+}
+
+export function isSafeRelativePosixPath(rel) {
+  if (typeof rel !== 'string' || !rel || rel.startsWith('/') || rel.includes('\\') || rel.includes('\0')) {
+    return false;
+  }
+  if (/^[A-Za-z]:/.test(rel)) return false;
+  const parts = rel.split('/');
+  for (const p of parts) {
+    if (!p || p === '.' || p === '..') return false;
+  }
+  return true;
+}
+
+export function validateCollectPatterns(patterns = []) {
+  const out = [];
+  for (const raw of patterns || []) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) throw new Error('Invalid --collect pattern: cannot be empty');
+    if (trimmed.startsWith('/') || trimmed.startsWith('\\') || trimmed.startsWith('~')) {
+      throw new Error(`Invalid --collect pattern (must be relative): ${trimmed}`);
+    }
+    if (/^[A-Za-z]:/.test(trimmed)) {
+      throw new Error(`Invalid --collect pattern (drive prefix forbidden): ${trimmed}`);
+    }
+    const normalized = trimmed.replace(/\\/g, '/');
+    const parts = normalized.split('/');
+    if (parts.includes('..')) {
+      throw new Error(`Invalid --collect pattern (.. traversal forbidden): ${trimmed}`);
+    }
+    const cleaned = normalized.startsWith('./') ? normalized.slice(2) : normalized;
+    if (!cleaned) throw new Error(`Invalid --collect pattern: ${trimmed}`);
+    out.push(cleaned);
+  }
+  return out;
+}
+
+function globPatternToRegex(pattern) {
+  const norm = String(pattern || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (!norm) return null;
+  let re = '^';
+  for (let i = 0; i < norm.length; i++) {
+    const ch = norm[i];
+    if (ch === '*') {
+      if (norm[i + 1] === '*') {
+        if (norm[i + 2] === '/') {
+          re += '(?:.*/)?';
+          i += 2;
+        } else {
+          re += '.*';
+          i += 1;
+        }
+      } else {
+        re += '[^/]*';
+      }
+    } else if (ch === '?') {
+      re += '[^/]';
+    } else {
+      re += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+    }
+  }
+  re += '$';
+  return new RegExp(re);
+}
+
+export function matchesCollectPattern(relPath, pattern) {
+  const clean = String(pattern || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (!clean) return false;
+  if (!clean.includes('*') && !clean.includes('?')) {
+    return relPath === clean || relPath.startsWith(`${clean}/`);
+  }
+  const re = globPatternToRegex(clean);
+  return re ? re.test(relPath) : false;
+}
+
+function collectRegularFilesNoSymlink(rootDir, filterFn = null) {
+  if (!rootDir || !fs.existsSync(rootDir)) return [];
+  let realRoot;
+  try {
+    realRoot = fs.realpathSync(rootDir);
+  } catch {
+    return [];
+  }
+  const realRootPrefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
+  const out = [];
+  const walk = (curDir, relPrefix) => {
+    let lst;
+    try {
+      lst = fs.lstatSync(curDir);
+    } catch {
+      return;
+    }
+    if (lst.isSymbolicLink() || !lst.isDirectory()) return;
+    let names;
+    try {
+      names = fs.readdirSync(curDir).sort();
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      if (!relPrefix && name === '.git') continue;
+      const full = path.join(curDir, name);
+      let st;
+      try {
+        st = fs.lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) continue;
+      const rel = relPrefix ? `${relPrefix}/${name}` : name;
+      if (st.isDirectory()) {
+        walk(full, rel);
+      } else if (st.isFile()) {
+        let realFile;
+        try {
+          realFile = fs.realpathSync(full);
+        } catch {
+          continue;
+        }
+        if (!realFile.startsWith(realRootPrefix)) continue;
+        if (filterFn && !filterFn(rel)) continue;
+        out.push({ relPath: rel, fullPath: full });
+      }
+    }
+  };
+  walk(rootDir, '');
+  return out;
+}
+
+function writeFileSafeNoSymlink(dataBuf, rootDir, relPath) {
+  if (!isSafeRelativePosixPath(relPath)) {
+    throw new Error(`Refusing unsafe deliverable path: ${relPath}`);
+  }
+  fs.mkdirSync(rootDir, { recursive: true });
+  const parts = relPath.split('/');
+  let cur = rootDir;
+  for (const dirPart of parts.slice(0, -1)) {
+    cur = path.join(cur, dirPart);
+    if (fs.existsSync(cur)) {
+      if (fs.lstatSync(cur).isSymbolicLink()) {
+        throw new Error(`Refusing symlink directory traversal for deliverable: ${relPath}`);
+      }
+    } else {
+      fs.mkdirSync(cur);
+    }
+  }
+  const dest = path.join(cur, parts[parts.length - 1]);
+  if (fs.existsSync(dest) && fs.lstatSync(dest).isSymbolicLink()) {
+    throw new Error(`Refusing to overwrite symlink deliverable target: ${relPath}`);
+  }
+  writeFileAtomicSecure(dest, dataBuf);
+}
+
+function captureDirtyDraftSync(gitDir, scratchDir) {
+  const stRes = runGitSync(gitDir, ['status', '--porcelain', '--untracked-files=all']);
+  if (stRes.exitCode !== 0) {
+    throw new Error(`git status failed in ${gitDir}: ${stRes.stderr}`);
+  }
+  const tmpIndex = path.join(scratchDir, `.tmp-dirty-index-${crypto.randomUUID()}`);
+  const gitEnv = { ...process.env, GIT_INDEX_FILE: tmpIndex };
+  try {
+    const rt = runGitSync(gitDir, ['read-tree', 'HEAD'], { env: gitEnv });
+    if (rt.exitCode !== 0) throw new Error(`git read-tree HEAD failed: ${rt.stderr}`);
+    const add = runGitSync(gitDir, ['add', '-A'], { env: gitEnv });
+    if (add.exitCode !== 0) throw new Error(`git add -A failed: ${add.stderr}`);
+    const tree = runGitSync(gitDir, ['write-tree'], { env: gitEnv });
+    if (tree.exitCode !== 0) throw new Error(`git write-tree failed: ${tree.stderr}`);
+    const treeSha = tree.stdout.trim();
+    if (!stRes.stdout.trim()) {
+      return { patch: Buffer.alloc(0), treeSha };
+    }
+    const diff = spawnSync(findGitExecutable(), ['-C', gitDir, 'diff', '--cached', '--binary', 'HEAD'], {
+      env: gitEnv,
+      maxBuffer: 20 * 1024 * 1024,
+      windowsHide: true,
+    });
+    if (diff.status !== 0) {
+      throw new Error(`Failed to export --include-dirty patch: ${(diff.stderr || '').toString('utf8')}`);
+    }
+    const patch = Buffer.from(diff.stdout || Buffer.alloc(0));
+    if (patch.length > 16 * 1024 * 1024) {
+      throw new Error(`--include-dirty patch exceeds 16 MiB limit (${patch.length} bytes)`);
+    }
+    return { patch, treeSha };
+  } finally {
+    try { fs.unlinkSync(tmpIndex); } catch { /* ignore */ }
+  }
+}
 
 const SUPPORTED_RUNNERS = [
   'codex',
@@ -1415,7 +1610,26 @@ export function resolveClientDefaults(runner, { homeDir = os.homedir(), env = pr
   return { model: '', effort: '' };
 }
 
-export function validateRunner(runner, model = '', effort = '', extraDirs = []) {
+export function normalizeRunnerModel(runner, rawModel = '') {
+  const trimmed = String(rawModel || '').trim();
+  if (runner === 'codex' && trimmed && /^\d+(?:\.\d+)?-[A-Za-z0-9._-]+$/.test(trimmed)) {
+    return `gpt-${trimmed}`;
+  }
+  return trimmed;
+}
+
+export function normalizeRunnerSpeed(runner, rawSpeed = '') {
+  const trimmed = String(rawSpeed || '').trim().toLowerCase();
+  if (!trimmed) return '';
+  if (runner !== 'codex') {
+    throw new Error(`${RUNNER_DISPLAY_NAMES[runner] || runner} does not support --speed`);
+  }
+  if (trimmed === 'fast' || trimmed === 'priority') return 'priority';
+  if (trimmed === 'standard' || trimmed === 'default') return 'default';
+  throw new Error('Invalid --speed (expected fast or standard)');
+}
+
+export function validateRunner(runner, model = '', effort = '', extraDirs = [], speed = '') {
   if (!SUPPORTED_RUNNERS.includes(runner)) {
     throw new Error(`Unsupported --runner: ${runner}`);
   }
@@ -1432,6 +1646,9 @@ export function validateRunner(runner, model = '', effort = '', extraDirs = []) 
     if (!/^[A-Za-z0-9_-]+$/.test(effort)) {
       throw new Error('Invalid --effort');
     }
+  }
+  if (speed) {
+    normalizeRunnerSpeed(runner, speed);
   }
   if (extraDirs.length > 0 && !['codex', 'claude', 'dsh', 'agy', 'kimi'].includes(runner)) {
     throw new Error(`${RUNNER_DISPLAY_NAMES[runner]} does not support --extra-dir`);
@@ -1461,16 +1678,19 @@ export function buildRunnerArgs(
   switch (runner) {
     case 'codex': {
       const notifyJson = JSON.stringify([nodePath, scriptPath, 'codex-notify', jobDir]);
-      const codexModel = meta.model ? ['-m', meta.model] : [];
+      const codexModel = meta.model ? ['-m', normalizeRunnerModel('codex', meta.model)] : [];
       const codexEffort = meta.effort
         ? ['-c', `model_reasoning_effort="${meta.effort}"`]
         : [];
+      const resolvedSpeed = meta.speed ? normalizeRunnerSpeed('codex', meta.speed) : '';
+      const codexSpeed = resolvedSpeed ? ['-c', `service_tier="${resolvedSpeed}"`] : [];
       if (isRepair && codexThreadId) {
         args.push(
           'exec',
           'resume',
           ...codexModel,
           ...codexEffort,
+          ...codexSpeed,
           '-c',
           `notify=${notifyJson}`,
           '--dangerously-bypass-approvals-and-sandbox'
@@ -1484,6 +1704,7 @@ export function buildRunnerArgs(
           meta.worktree,
           ...codexModel,
           ...codexEffort,
+          ...codexSpeed,
           '-c',
           `notify=${notifyJson}`,
           '--dangerously-bypass-approvals-and-sandbox',
@@ -2690,8 +2911,13 @@ export class WorkerEngine {
     }
 
     const runner = spec.runner || 'codex';
+    let validatedCollect = [];
+    let normalizedSpeed = '';
     try {
-      validateRunner(runner, spec.model || '', spec.effort || '', []);
+      const normalizedModel = normalizeRunnerModel(runner, spec.model || '');
+      normalizedSpeed = normalizeRunnerSpeed(runner, spec.speed || '');
+      validateRunner(runner, normalizedModel, spec.effort || '', [], normalizedSpeed);
+      validatedCollect = validateCollectPatterns(Array.isArray(spec.collect) ? spec.collect : []);
     } catch (err) {
       return { status: 400, body: { ok: false, error: err.message } };
     }
@@ -2737,6 +2963,22 @@ export class WorkerEngine {
             }
           });
           createdGitWorktree = true;
+          if (typeof spec.input_patch_b64 === 'string' && spec.input_patch_b64.length > 0) {
+            const patchBuf = Buffer.from(spec.input_patch_b64, 'base64');
+            if (patchBuf.length > 16 * 1024 * 1024) {
+              throw new Error('input_patch_b64 exceeds 16 MiB limit');
+            }
+            const tmpPatch = path.join(this.root, `input-${jobId}.patch`);
+            writeFileAtomicSecure(tmpPatch, patchBuf);
+            try {
+              const appRes = await runGitAsync(wt, ['apply', '--binary', '--whitespace=nowarn', tmpPatch], 30000);
+              if (appRes.exitCode !== 0) {
+                throw new Error(`input_patch apply failed: ${appRes.stderr}`);
+              }
+            } finally {
+              try { fs.unlinkSync(tmpPatch); } catch { /* ignore */ }
+            }
+          }
         } else {
           const existed = fs.existsSync(wt);
           ensureDirSecure(wt);
@@ -2753,6 +2995,7 @@ export class WorkerEngine {
             base_sha: baseSha,
             worktree: wt,
             skip_git_repo_check: skipGit,
+            collect: validatedCollect,
           });
 
           const launchOpts = {
@@ -2761,8 +3004,10 @@ export class WorkerEngine {
             worktree: wt,
             promptFile,
             runner,
-            model: spec.model || '',
+            model: normalizeRunnerModel(runner, spec.model || ''),
             effort: spec.effort || '',
+            speed: normalizedSpeed,
+            collect: validatedCollect,
             timeout: spec.timeout_sec !== undefined ? Number(spec.timeout_sec) : null,
             verify: spec.verify_command || null,
             verifyRetries:
@@ -2878,8 +3123,76 @@ export class WorkerEngine {
         }
       }
 
+      // Pack --collect matches and ODDJOB_OUT_DIR files into 8 MiB chunked deliverables
+      const collectPatterns = Array.isArray(spec.collect) ? spec.collect : [];
+      const entries = [];
+      for (const item of collectRegularFilesNoSymlink(path.join(runDir, 'out'))) {
+        entries.push({ scope: 'out', relPath: item.relPath, fullPath: item.fullPath });
+      }
+      if (collectPatterns.length > 0 && wt && fs.existsSync(wt)) {
+        const wtFiles = collectRegularFilesNoSymlink(wt, (rel) =>
+          collectPatterns.some((pat) => matchesCollectPattern(rel, pat))
+        );
+        for (const item of wtFiles) {
+          entries.push({ scope: 'worktree', relPath: item.relPath, fullPath: item.fullPath });
+        }
+      }
+      entries.sort((a, b) =>
+        a.scope !== b.scope ? a.scope.localeCompare(b.scope) : a.relPath.localeCompare(b.relPath)
+      );
+
+      const extraArtifactNames = [];
+      if (entries.length > 0) {
+        const buffers = [];
+        const fileMetas = [];
+        let totalBytes = 0;
+        for (const e of entries) {
+          const data = fs.readFileSync(e.fullPath);
+          if (totalBytes + data.length > MAX_DELIVERABLES_TOTAL_BYTES) {
+            throw new Error('Collected deliverables exceed 512 MiB limit');
+          }
+          fileMetas.push({
+            scope: e.scope,
+            path: e.relPath,
+            size: data.length,
+            sha256: sha256Hex(data),
+            offset: totalBytes,
+          });
+          buffers.push(data);
+          totalBytes += data.length;
+        }
+        const blob = Buffer.concat(buffers, totalBytes);
+        const chunkMetas = [];
+        let idx = 0;
+        let pos = 0;
+        while (pos < blob.length || (blob.length === 0 && idx === 0)) {
+          const end = Math.min(pos + DELIVERABLE_CHUNK_BYTES, blob.length);
+          const chunkBuf = blob.subarray(pos, end);
+          const cname = `deliverables.part${String(idx).padStart(4, '0')}`;
+          writeFileAtomicSecure(path.join(runDir, cname), chunkBuf);
+          extraArtifactNames.push(cname);
+          chunkMetas.push({
+            name: cname,
+            index: idx,
+            size: chunkBuf.length,
+            sha256: sha256Hex(chunkBuf),
+          });
+          pos = end;
+          idx += 1;
+          if (blob.length === 0) break;
+        }
+        writeJSONSecure(path.join(runDir, 'deliverables.json'), {
+          version: 1,
+          total_bytes: totalBytes,
+          chunk_size: DELIVERABLE_CHUNK_BYTES,
+          chunk_count: chunkMetas.length,
+          chunks: chunkMetas,
+          files: fileMetas,
+        });
+      }
+
       const list = [];
-      for (const name of [...ALLOWED_ARTIFACTS].sort()) {
+      for (const name of [...[...ALLOWED_ARTIFACTS].sort(), ...extraArtifactNames]) {
         const p = path.join(runDir, name);
         if (!fs.existsSync(p)) continue;
         const data = fs.readFileSync(p);
@@ -2967,7 +3280,7 @@ export class WorkerEngine {
   }
 
   handleArtifact(jobId, name) {
-    if (!validJobId(jobId) || !ALLOWED_ARTIFACTS.has(name)) {
+    if (!validJobId(jobId) || !isAllowedArtifactName(name)) {
       return { status: 400, data: null, sha256: null };
     }
     const p = path.join(this.runsDir, jobId, name);
@@ -4246,6 +4559,9 @@ function launchJob(opts, { stateRoot = getStateRoot() } = {}) {
     runner = 'codex',
     model = '',
     effort = '',
+    speed = '',
+    collect = [],
+    includeDirty = false,
     timeout = null,
     verify = null,
     verifyRetries = null,
@@ -4260,9 +4576,11 @@ function launchJob(opts, { stateRoot = getStateRoot() } = {}) {
 
   if (!validJobId(jobId)) throw new Error(`Invalid --job-id: ${jobId}`);
   const defaults = target ? { model: '', effort: '' } : resolveClientDefaults(runner);
-  const effectiveModel = model || defaults.model || '';
+  const effectiveModel = normalizeRunnerModel(runner, model || defaults.model || '');
   const effectiveEffort = effort || defaults.effort || '';
-  validateRunner(runner, effectiveModel, effectiveEffort, extraDirs);
+  const effectiveSpeed = normalizeRunnerSpeed(runner, speed || '');
+  const validatedCollect = validateCollectPatterns(collect);
+  validateRunner(runner, effectiveModel, effectiveEffort, extraDirs, effectiveSpeed);
   if (returnTo !== 'wait') {
     throw new Error('Portable oddjob currently supports --return-to wait');
   }
@@ -4342,6 +4660,30 @@ function launchJob(opts, { stateRoot = getStateRoot() } = {}) {
     const effectiveVerifyRetries =
       verifyRetries !== null && verifyRetries !== undefined ? Number(verifyRetries) : verify ? 1 : 0;
 
+    let inputTreeSha = null;
+    let hasInputPatch = false;
+    if (includeDirty && !skipGit && baseSha) {
+      const draftSource = autoWorktree ? repoAbs : primaryGitWt;
+      const captured = captureDirtyDraftSync(draftSource, jobDir);
+      if (captured.patch.length > 0) {
+        writeFileAtomicSecure(path.join(jobDir, 'input.patch'), captured.patch);
+        hasInputPatch = true;
+        if (!autoWorktree) {
+          inputTreeSha = captured.treeSha;
+        } else if (!target) {
+          const applyRes = runGitSync(worktreeAbs, [
+            'apply',
+            '--binary',
+            '--whitespace=nowarn',
+            path.join(jobDir, 'input.patch'),
+          ]);
+          if (applyRes.exitCode !== 0) {
+            throw new Error(`Failed to apply --include-dirty patch to auto worktree: ${applyRes.stderr}`);
+          }
+        }
+      }
+    }
+
     const meta = {
       job_id: jobId,
       repo: repoAbs,
@@ -4354,7 +4696,11 @@ function launchJob(opts, { stateRoot = getStateRoot() } = {}) {
       runner,
       model: effectiveModel,
       effort: effectiveEffort,
+      speed: effectiveSpeed,
       extra_dirs: resolvedExtraDirs,
+      collect: validatedCollect,
+      include_dirty: hasInputPatch,
+      input_tree_sha: inputTreeSha,
       skip_git_repo_check: Boolean(skipGit),
       started_at: Date.now() / 1000,
       timeout_sec: timeout !== null && timeout !== undefined ? Number(timeout) : null,
@@ -4549,7 +4895,10 @@ async function runLocalWorkerStep({
     kimiSessionId: isRepair ? extractKimiSessionId(jobDir) : null,
   });
 
+  const outDir = path.join(jobDir, 'out');
+  ensureDirSecure(outDir);
   const env = stripParentSessionEnv(process.env);
+  env.ODDJOB_OUT_DIR = outDir;
   const spec = buildSpawnSpec(exe, args, { env });
   const stdoutPath = stdoutFile || path.join(jobDir, 'codex_stdout.log');
   const stderrPath = path.join(jobDir, 'codex_stderr.log');
@@ -4576,7 +4925,10 @@ async function runLocalWorkerStep({
 }
 
 async function runVerifyStep({ jobDir, meta, command, deadlineMs }) {
+  const outDir = path.join(jobDir, 'out');
+  ensureDirSecure(outDir);
   const env = stripParentSessionEnv(process.env);
+  env.ODDJOB_OUT_DIR = outDir;
   const spec = buildVerifySpawnSpec(command, { env });
   const verifyLog = path.join(jobDir, 'verify.log');
   return await spawnMonitored({
@@ -4949,15 +5301,15 @@ async function pollAndFinalizeRemote({
   }
   if (!finalPayload) throw new Error('No final payload from remote worker');
 
-  // Download & SHA-256 verify all artifacts
+  // Download & SHA-256 verify all artifacts (including deliverables.json and deliverables.partNNNN)
   const artifacts = Array.isArray(finalPayload.artifacts) ? finalPayload.artifacts : [];
   for (const art of artifacts) {
-    if (!art || !ALLOWED_ARTIFACTS.has(art.name)) continue;
+    if (!art || !isAllowedArtifactName(art.name)) continue;
     const dl = await targetRequest({
       target,
       method: 'GET',
       reqPath: `/v1/jobs/${encodeURIComponent(jobId)}/artifacts/${encodeURIComponent(art.name)}`,
-      timeoutSec: 120,
+      timeoutSec: 180,
       preferTransport: currentTransport,
       stateRoot,
     });
@@ -4976,6 +5328,7 @@ async function pollAndFinalizeRemote({
   const worktree = meta.primary_git_worktree || meta.worktree || '';
   const baseSha = meta.base_sha || '';
   const expectedBranch = meta.branch || '';
+  const inputTreeSha = meta.input_tree_sha || '';
   const skipGit = Boolean(meta.skip_git_repo_check);
   let locallyCancelled = fs.existsSync(cancelFile);
   const remoteResult = (finalPayload.result && typeof finalPayload.result === 'object')
@@ -4983,41 +5336,151 @@ async function pollAndFinalizeRemote({
     : {};
   const remoteHead = remoteResult.head_sha || '';
   const bundlePath = path.join(jobDir, 'changes.bundle');
+  const uncommittedPath = path.join(jobDir, 'uncommitted.patch');
+  const hasUncommittedPatch = fs.existsSync(uncommittedPath) && fs.statSync(uncommittedPath).size > 0;
 
   let integrationError = null;
-  if (!skipGit && !locallyCancelled && worktree && baseSha && remoteHead && remoteHead !== baseSha) {
-    if (!fs.existsSync(bundlePath)) {
-      throw new Error(
-        `Remote job advanced HEAD to ${remoteHead.slice(0, 8)} but changes.bundle is missing; remote worktree retained`
-      );
-    }
-    const remoteRef = `refs/oddjob-remote/${jobId}`;
-    await runGitOrThrow(worktree, ['fetch', '-f', bundlePath, `HEAD:${remoteRef}`], 60000);
-    const fetchedSha = await runGitOrThrow(worktree, ['rev-parse', remoteRef], 15000);
-    if (fetchedSha !== remoteHead) {
-      throw new Error(`Remote bundle HEAD mismatch: expected ${remoteHead.slice(0, 8)}, got ${fetchedSha.slice(0, 8)}`);
-    }
+  let uncommittedApplied = null;
+  let uncommittedApplyError = null;
+  const needsWorktreeIntegration =
+    !skipGit && !locallyCancelled && worktree && baseSha && ((remoteHead && remoteHead !== baseSha) || hasUncommittedPatch);
+
+  if (needsWorktreeIntegration) {
     const localHead = await runGitOrThrow(worktree, ['rev-parse', 'HEAD'], 15000);
     const localBranch = await runGitOrThrow(worktree, ['rev-parse', '--abbrev-ref', 'HEAD'], 15000);
     const localDirty = await runGitOrThrow(worktree, ['status', '--porcelain', '--untracked-files=all'], 15000);
-    locallyCancelled = fs.existsSync(cancelFile);
-    if (locallyCancelled) {
-      // Skip merge if cancellation arrived during fetch/checks.
-    } else if (expectedBranch && localBranch !== expectedBranch) {
-      integrationError = `Local worktree branch changed (expected ${expectedBranch}, found ${localBranch}); preserved changes.bundle and ${remoteRef}`;
-    } else if (localHead !== baseSha) {
-      integrationError = `Local worktree HEAD diverged (expected ${baseSha.slice(0, 8)}, found ${localHead.slice(0, 8)}); preserved changes.bundle and ${remoteRef}`;
-    } else if (localDirty) {
-      integrationError = `Local worktree has uncommitted changes; preserved changes.bundle and ${remoteRef} without overwriting local edits`;
-    } else {
+    let baselineResetAllowed = false;
+    if (localDirty && inputTreeSha) {
       try {
-        await runGitOrThrow(worktree, ['merge', '--ff-only', '--no-overwrite-ignore', remoteHead], 30000);
-      } catch (err) {
-        integrationError = `Cannot fast-forward merge ${remoteHead.slice(0, 8)}: ${err ? err.message : err} (preserved changes.bundle and ${remoteRef})`;
+        const cur = captureDirtyDraftSync(worktree, jobDir);
+        if (cur.treeSha === inputTreeSha) baselineResetAllowed = true;
+      } catch {
+        // treat as conflict
+      }
+    }
+
+    if (remoteHead && remoteHead !== baseSha) {
+      if (!fs.existsSync(bundlePath)) {
+        throw new Error(
+          `Remote job advanced HEAD to ${remoteHead.slice(0, 8)} but changes.bundle is missing; remote worktree retained`
+        );
+      }
+      const remoteRef = `refs/oddjob-remote/${jobId}`;
+      await runGitOrThrow(worktree, ['fetch', '-f', bundlePath, `HEAD:${remoteRef}`], 60000);
+      const fetchedSha = await runGitOrThrow(worktree, ['rev-parse', remoteRef], 15000);
+      if (fetchedSha !== remoteHead) {
+        throw new Error(`Remote bundle HEAD mismatch: expected ${remoteHead.slice(0, 8)}, got ${fetchedSha.slice(0, 8)}`);
+      }
+      locallyCancelled = fs.existsSync(cancelFile);
+      if (locallyCancelled) {
+        // Skip merge if cancellation arrived during fetch/checks.
+      } else if (expectedBranch && localBranch !== expectedBranch) {
+        integrationError = `Local worktree branch changed (expected ${expectedBranch}, found ${localBranch}); preserved changes.bundle and ${remoteRef}`;
+      } else if (localHead !== baseSha) {
+        integrationError = `Local worktree HEAD diverged (expected ${baseSha.slice(0, 8)}, found ${localHead.slice(0, 8)}); preserved changes.bundle and ${remoteRef}`;
+      } else if (localDirty && !baselineResetAllowed) {
+        integrationError = `Local worktree has uncommitted changes; preserved changes.bundle and ${remoteRef} without overwriting local edits`;
+      } else {
+        if (baselineResetAllowed) {
+          await runGitOrThrow(worktree, ['reset', '--hard', baseSha], 30000);
+          await runGitOrThrow(worktree, ['clean', '-fd'], 30000);
+        }
+        try {
+          await runGitOrThrow(worktree, ['merge', '--ff-only', '--no-overwrite-ignore', remoteHead], 30000);
+        } catch (err) {
+          integrationError = `Cannot fast-forward merge ${remoteHead.slice(0, 8)}: ${err ? err.message : err} (preserved changes.bundle and ${remoteRef})`;
+        }
+      }
+    } else if (hasUncommittedPatch) {
+      if (expectedBranch && localBranch !== expectedBranch) {
+        integrationError = `Local worktree branch changed (expected ${expectedBranch}, found ${localBranch}); preserved uncommitted.patch`;
+      } else if (localHead !== baseSha) {
+        integrationError = `Local worktree HEAD diverged (expected ${baseSha.slice(0, 8)}, found ${localHead.slice(0, 8)}); preserved uncommitted.patch`;
+      } else if (localDirty && !baselineResetAllowed) {
+        integrationError = `Local worktree has uncommitted changes; preserved uncommitted.patch without overwriting local edits`;
+      } else if (baselineResetAllowed) {
+        await runGitOrThrow(worktree, ['reset', '--hard', baseSha], 30000);
+        await runGitOrThrow(worktree, ['clean', '-fd'], 30000);
+      }
+    }
+
+    if (!integrationError && !locallyCancelled && hasUncommittedPatch) {
+      const appRes = await runGitAsync(worktree, ['apply', '--binary', '--whitespace=nowarn', uncommittedPath], 30000);
+      if (appRes.exitCode === 0) {
+        uncommittedApplied = true;
+      } else {
+        uncommittedApplied = false;
+        uncommittedApplyError = (appRes.stderr || '').trim();
       }
     }
   }
   locallyCancelled = locallyCancelled || fs.existsSync(cancelFile);
+
+  // Unpack verified chunked binary deliverables
+  const collectedFiles = [];
+  let collectedBytes = 0;
+  let collectedFallbackDir = null;
+  let hasOutFiles = false;
+  const delivManifestPath = path.join(jobDir, 'deliverables.json');
+  if (fs.existsSync(delivManifestPath)) {
+    const manifest = readJSONOrNull(delivManifestPath);
+    if (manifest && Array.isArray(manifest.chunks) && Array.isArray(manifest.files)) {
+      const partBufs = [];
+      const partNames = [];
+      for (const ch of manifest.chunks) {
+        if (!ch || !isAllowedArtifactName(ch.name)) {
+          throw new Error('deliverables.json contains invalid chunk name');
+        }
+        partNames.push(ch.name);
+        const buf = fs.readFileSync(path.join(jobDir, ch.name));
+        if (ch.sha256 && sha256Hex(buf) !== ch.sha256) {
+          throw new Error(`SHA-256 mismatch for deliverable chunk ${ch.name}`);
+        }
+        partBufs.push(buf);
+      }
+      const combined = Buffer.concat(partBufs);
+      const outRoot = path.join(jobDir, 'out');
+      let safeWorktreeDest;
+      if (!integrationError && !locallyCancelled && worktree) {
+        safeWorktreeDest = worktree;
+      } else {
+        safeWorktreeDest = path.join(jobDir, 'collected_worktree');
+        collectedFallbackDir = safeWorktreeDest;
+      }
+      for (const f of manifest.files) {
+        if (
+          !f ||
+          (f.scope !== 'out' && f.scope !== 'worktree') ||
+          !isSafeRelativePosixPath(f.path) ||
+          typeof f.offset !== 'number' ||
+          typeof f.size !== 'number' ||
+          f.offset < 0 ||
+          f.size < 0 ||
+          f.offset + f.size > combined.length
+        ) {
+          throw new Error('Invalid or out-of-bounds entry in deliverables.json');
+        }
+        const slice = combined.subarray(f.offset, f.offset + f.size);
+        if (f.sha256 && sha256Hex(slice) !== f.sha256) {
+          throw new Error(`SHA-256 mismatch for deliverable file ${f.path}`);
+        }
+        const destRoot = f.scope === 'out' ? outRoot : safeWorktreeDest;
+        if (f.scope === 'out') hasOutFiles = true;
+        writeFileSafeNoSymlink(slice, destRoot, f.path);
+        collectedBytes += f.size;
+        collectedFiles.push({
+          scope: f.scope,
+          path: f.path,
+          size: f.size,
+          sha256: f.sha256,
+          local_path: path.join(destRoot, ...f.path.split('/')),
+        });
+      }
+      for (const cname of partNames) {
+        try { fs.unlinkSync(path.join(jobDir, cname)); } catch { /* ignore */ }
+      }
+    }
+  }
 
   const localResult = {
     ...remoteResult,
@@ -5034,8 +5497,24 @@ async function pollAndFinalizeRemote({
   }
   localResult.elapsed_sec = Math.round(((Date.now() - startedMs) / 1000) * 10) / 10;
   localResult.finished_at = Date.now() / 1000;
-  if (fs.existsSync(path.join(jobDir, 'uncommitted.patch'))) {
-    localResult.uncommitted_patch = path.join(jobDir, 'uncommitted.patch');
+  if (fs.existsSync(uncommittedPath)) {
+    localResult.uncommitted_patch = uncommittedPath;
+  }
+  if (uncommittedApplied !== null) {
+    localResult.uncommitted_applied = uncommittedApplied;
+  }
+  if (uncommittedApplyError) {
+    localResult.uncommitted_apply_error = uncommittedApplyError;
+  }
+  if (collectedFiles.length > 0) {
+    localResult.collected_files = collectedFiles;
+    localResult.collected_bytes = collectedBytes;
+  }
+  if (hasOutFiles) {
+    localResult.out_dir = path.join(jobDir, 'out');
+  }
+  if (collectedFallbackDir) {
+    localResult.collected_fallback_dir = collectedFallbackDir;
   }
   if (integrationError) {
     localResult.integration_conflict = true;
@@ -5141,6 +5620,7 @@ async function superviseRemote(jobDir, meta, stateRoot = getStateRoot()) {
     runner: meta.runner || 'codex',
     model: meta.model || '',
     effort: meta.effort || '',
+    speed: meta.speed || '',
     prompt,
     skip_git_repo_check: skipGit,
     verify_retries: Number(meta.verify_retries) || 0,
@@ -5148,6 +5628,12 @@ async function superviseRemote(jobDir, meta, stateRoot = getStateRoot()) {
   };
   if (meta.timeout_sec) submitSpec.timeout_sec = meta.timeout_sec;
   if (meta.verify_command) submitSpec.verify_command = meta.verify_command;
+  if (Array.isArray(meta.collect) && meta.collect.length > 0) submitSpec.collect = meta.collect;
+  const inputPatchPath = path.join(jobDir, 'input.patch');
+  if (fs.existsSync(inputPatchPath)) {
+    const pBuf = fs.readFileSync(inputPatchPath);
+    if (pBuf.length > 0) submitSpec.input_patch_b64 = pBuf.toString('base64');
+  }
 
   const specDigest = sha256Hex(Buffer.from(stableStringify(submitSpec), 'utf8'));
   submitSpec.spec_digest = specDigest;
@@ -5429,6 +5915,13 @@ async function waitJobs(jobRefs, { brief = false, stateRoot = getStateRoot() } =
       if (result.target) briefPayload.target = result.target;
       if (result.verify_attempts > 0) briefPayload.verify_attempts = result.verify_attempts;
       if (result.review_file) briefPayload.review_file = result.review_file;
+      if (Array.isArray(result.collected_files) && result.collected_files.length > 0) {
+        briefPayload.collected_count = result.collected_files.length;
+      }
+      if (result.out_dir) briefPayload.out_dir = result.out_dir;
+      if (typeof result.uncommitted_applied === 'boolean') {
+        briefPayload.uncommitted_applied = result.uncommitted_applied;
+      }
       if (code !== 0 || cancelled) {
         let rawErr =
           (result.verify_error && String(result.verify_error).trim()) ||
@@ -6374,8 +6867,9 @@ Usage:
   oddjob launch --job-id ID --repo DIR (--new-worktree|--worktree DIR|auto) --prompt-file FILE
          [--target NAME|tag:TAG|http://...|tcp://...] [--token-file FILE]
          [--runner codex|claude|dsh|agy|opencode|zcode|mcode|kimi]
-         [--model NAME] [--effort LEVEL] [--timeout SEC]
+         [--model NAME] [--effort LEVEL] [--speed fast|standard] [--timeout SEC]
          [--verify CMD] [--verify-retries 0|1|2] [--verify-timeout SEC]
+         [--include-dirty] [--collect REL_PATH_OR_GLOB ...]
          [--return-to wait] [--jobs-dir DIR] [--git-worktree DIR] [--extra-dir DIR ...] [--skip-git-repo-check]
   oddjob wait [--brief] JOB_DIR [JOB_DIR ...]
   oddjob status JOB_DIR|JOB_ID
@@ -6682,6 +7176,7 @@ async function main() {
         '--runner',
         '--model',
         '--effort',
+        '--speed',
         '--timeout',
         '--verify',
         '--verify-retries',
@@ -6691,8 +7186,8 @@ async function main() {
         '--jobs-dir',
         '--git-worktree',
       ],
-      boolFlags: ['--new-worktree', '--skip-git-repo-check'],
-      multiFlags: ['--extra-dir'],
+      boolFlags: ['--new-worktree', '--include-dirty', '--skip-git-repo-check'],
+      multiFlags: ['--extra-dir', '--collect'],
     });
     if (opts['--new-worktree']) {
       if (opts['--worktree']) throw new Error('--new-worktree cannot be combined with --worktree');
@@ -6720,6 +7215,9 @@ async function main() {
       runner: opts['--runner'] || 'codex',
       model: opts['--model'] || '',
       effort: opts['--effort'] || '',
+      speed: opts['--speed'] || '',
+      collect: multi['--collect'],
+      includeDirty: Boolean(opts['--include-dirty']),
       timeout: opts['--timeout'] !== undefined ? Number(opts['--timeout']) : null,
       verify: opts['--verify'] || null,
       verifyRetries: opts['--verify-retries'] !== undefined ? Number(opts['--verify-retries']) : null,

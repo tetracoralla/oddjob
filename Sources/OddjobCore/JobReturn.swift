@@ -184,6 +184,15 @@ extension AgentJob {
                 if let attempts = result["verify_attempts"] as? Int, attempts > 0 {
                     briefPayload["verify_attempts"] = attempts
                 }
+                if let collected = result["collected_files"] as? [[String: Any]], !collected.isEmpty {
+                    briefPayload["collected_count"] = collected.count
+                }
+                if let outDir = result["out_dir"] as? String, !outDir.isEmpty {
+                    briefPayload["out_dir"] = outDir
+                }
+                if let applied = result["uncommitted_applied"] as? Bool {
+                    briefPayload["uncommitted_applied"] = applied
+                }
                 if code != 0 || cancelled {
                     let rawErr: String = {
                         if let ve = result["verify_error"] as? String, !ve.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

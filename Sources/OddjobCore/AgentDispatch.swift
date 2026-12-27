@@ -17,7 +17,11 @@ private struct DispatchRecord: Codable {
     let runner: Worker
     let model: String
     let effort: String
+    let speed: String
     let extra_dirs: [String]
+    let collect: [String]
+    let include_dirty: Bool
+    let input_tree_sha: String?
     let skip_git_repo_check: Bool
     let started_at: Double
     let timeout_sec: Int?
@@ -29,7 +33,8 @@ private struct DispatchRecord: Codable {
 
     enum CodingKeys: String, CodingKey {
         case job_id, repo, worktree, primary_git_worktree, branch, base_sha
-        case session_id, return_to, runner, model, effort, extra_dirs
+        case session_id, return_to, runner, model, effort, speed, extra_dirs
+        case collect, include_dirty, input_tree_sha
         case skip_git_repo_check, started_at, timeout_sec
         case verify_command, verify_retries, verify_timeout_sec
         case target, token_file
@@ -47,7 +52,11 @@ private struct DispatchRecord: Codable {
         runner: Worker,
         model: String,
         effort: String,
+        speed: String = "",
         extra_dirs: [String],
+        collect: [String] = [],
+        include_dirty: Bool = false,
+        input_tree_sha: String? = nil,
         skip_git_repo_check: Bool,
         started_at: Double,
         timeout_sec: Int? = nil,
@@ -68,7 +77,11 @@ private struct DispatchRecord: Codable {
         self.runner = runner
         self.model = model
         self.effort = effort
+        self.speed = speed
         self.extra_dirs = extra_dirs
+        self.collect = collect
+        self.include_dirty = include_dirty
+        self.input_tree_sha = input_tree_sha
         self.skip_git_repo_check = skip_git_repo_check
         self.started_at = started_at
         self.timeout_sec = timeout_sec
@@ -92,7 +105,11 @@ private struct DispatchRecord: Codable {
         runner = try c.decodeIfPresent(Worker.self, forKey: .runner) ?? .codex
         model = try c.decodeIfPresent(String.self, forKey: .model) ?? ""
         effort = try c.decodeIfPresent(String.self, forKey: .effort) ?? ""
+        speed = try c.decodeIfPresent(String.self, forKey: .speed) ?? ""
         extra_dirs = try c.decodeIfPresent([String].self, forKey: .extra_dirs) ?? []
+        collect = try c.decodeIfPresent([String].self, forKey: .collect) ?? []
+        include_dirty = try c.decodeIfPresent(Bool.self, forKey: .include_dirty) ?? false
+        input_tree_sha = try c.decodeIfPresent(String.self, forKey: .input_tree_sha)
         skip_git_repo_check = try c.decodeIfPresent(Bool.self, forKey: .skip_git_repo_check) ?? false
         started_at = try c.decode(Double.self, forKey: .started_at)
         timeout_sec = try c.decodeIfPresent(Int.self, forKey: .timeout_sec)
@@ -128,7 +145,77 @@ package enum AgentDispatch {
         return url.resolvingSymlinksInPath().path
     }
 
-    package static func launch(_ options: [String: String], extra: [String], skipGit: Bool) throws -> [String: Any] {
+    package static func captureDirtyDraft(in gitDir: String, scratchDir: URL) throws -> (patch: Data, treeSha: String) {
+        let stRes = OddjobCollector.runCommand(
+            executable: AgentJob.gitExecutable,
+            args: ["-C", gitDir, "status", "--porcelain", "--untracked-files=all"],
+            cwd: nil,
+            timeout: 15
+        )
+        guard stRes.exitCode == 0 else {
+            throw WatchError("读取本地脏工作树状态失败：\(stRes.stderr)")
+        }
+        let tmpIndex = scratchDir.appendingPathComponent(".tmp-dirty-index-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpIndex) }
+        var gitEnv = ProcessInfo.processInfo.environment
+        gitEnv["GIT_INDEX_FILE"] = tmpIndex.path
+        let rt = OddjobCollector.runCommand(
+            executable: AgentJob.gitExecutable,
+            args: ["-C", gitDir, "read-tree", "HEAD"],
+            cwd: nil,
+            timeout: 30,
+            environment: gitEnv
+        )
+        guard rt.exitCode == 0 else {
+            throw WatchError("git read-tree HEAD 失败：\(rt.stderr)")
+        }
+        let add = OddjobCollector.runCommand(
+            executable: AgentJob.gitExecutable,
+            args: ["-C", gitDir, "add", "-A"],
+            cwd: nil,
+            timeout: 30,
+            environment: gitEnv
+        )
+        guard add.exitCode == 0 else {
+            throw WatchError("git add -A 失败：\(add.stderr)")
+        }
+        let tree = OddjobCollector.runCommand(
+            executable: AgentJob.gitExecutable,
+            args: ["-C", gitDir, "write-tree"],
+            cwd: nil,
+            timeout: 30,
+            environment: gitEnv
+        )
+        guard tree.exitCode == 0 else {
+            throw WatchError("git write-tree 失败：\(tree.stderr)")
+        }
+        let treeSha = tree.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        if stRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return (Data(), treeSha)
+        }
+        let diff = OddjobCollector.runCommandData(
+            executable: AgentJob.gitExecutable,
+            args: ["-C", gitDir, "diff", "--cached", "--binary", "HEAD"],
+            cwd: nil,
+            timeout: 45,
+            environment: gitEnv
+        )
+        guard diff.exitCode == 0 else {
+            throw WatchError("打包本地未提交草稿失败：\(diff.stderr)")
+        }
+        guard diff.stdout.count <= 16 * 1024 * 1024 else {
+            throw WatchError("--include-dirty 本地未提交草稿超过 16 MiB 上限（\(diff.stdout.count) 字节），请先清理大文件或提交后再派单")
+        }
+        return (diff.stdout, treeSha)
+    }
+
+    package static func launch(
+        _ options: [String: String],
+        extra: [String],
+        collect: [String] = [],
+        includeDirty: Bool = false,
+        skipGit: Bool
+    ) throws -> [String: Any] {
         func required(_ key: String) throws -> String {
             guard let value = options[key], !value.isEmpty else { throw WatchError("缺少必填参数：\(key)") }
             return value
@@ -145,8 +232,11 @@ package enum AgentDispatch {
         let defaults: (model: String?, effort: String?) = hasRemoteTarget
             ? (nil, nil)
             : OddjobCollector.resolveClientDefaults(runner: runner.rawValue, home: AgentJob.home)
-        let model = try runner == .agy ? required("--model") : (options["--model"] ?? defaults.model ?? "")
+        let rawModel = try runner == .agy ? required("--model") : (options["--model"] ?? defaults.model ?? "")
+        let model = runner.normalizeModel(rawModel)
         let effort = options["--effort"] ?? defaults.effort ?? ""
+        let speed = try runner.normalizeSpeed(options["--speed"] ?? "")
+        let validatedCollect = try Worker.validateCollectPatterns(collect)
         try runner.validate(model: model, effort: effort, extra: extra)
         let repo = try directory(required("--repo"))
         let rawWorktree = try required("--worktree")
@@ -262,15 +352,39 @@ package enum AgentDispatch {
                 base = try git(gitDir, "rev-parse", "HEAD")
                 branch = try git(gitDir, "rev-parse", "--abbrev-ref", "HEAD")
             }
+            let job = AgentJob(path.path)
+            var inputTreeSha: String? = nil
+            var hasInputPatch = false
+            if includeDirty && !skipGit && !base.isEmpty {
+                let draftSource = autoWorktree ? repo : gitDir
+                let captured = try captureDirtyDraft(in: draftSource, scratchDir: job.dir)
+                if !captured.patch.isEmpty {
+                    try captured.patch.write(to: job.file("input.patch"), options: .atomic)
+                    hasInputPatch = true
+                    if !autoWorktree {
+                        inputTreeSha = captured.treeSha
+                    } else if resolvedTargetName == nil {
+                        let applyRes = OddjobCollector.runCommand(
+                            executable: AgentJob.gitExecutable,
+                            args: ["-C", worktree, "apply", "--binary", "--whitespace=nowarn", job.file("input.patch").path],
+                            cwd: nil,
+                            timeout: 30
+                        )
+                        guard applyRes.exitCode == 0 else {
+                            throw WatchError("应用 --include-dirty 草稿到新工作树失败：\(applyRes.stderr)")
+                        }
+                    }
+                }
+            }
             let record = DispatchRecord(
                 job_id: id, repo: repo, worktree: worktree, primary_git_worktree: gitDir, branch: branch, base_sha: base,
-                session_id: session, return_to: route, runner: runner, model: model, effort: effort,
-                extra_dirs: extraDirs, skip_git_repo_check: skipGit, started_at: Date().timeIntervalSince1970,
+                session_id: session, return_to: route, runner: runner, model: model, effort: effort, speed: speed,
+                extra_dirs: extraDirs, collect: validatedCollect, include_dirty: hasInputPatch, input_tree_sha: inputTreeSha,
+                skip_git_repo_check: skipGit, started_at: Date().timeIntervalSince1970,
                 timeout_sec: timeoutSec, verify_command: verifyCommand, verify_retries: verifyRetries,
                 verify_timeout_sec: verifyTimeoutSec,
                 target: resolvedTargetName, token_file: tokenFile
             )
-            let job = AgentJob(path.path)
             try Data(prompt.utf8).write(to: job.file("prompt.txt"), options: .atomic)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]
@@ -287,6 +401,9 @@ package enum AgentDispatch {
                 "model": model, "effort": effort, "worktree": worktree, "branch": branch,
                 "base_sha": base, "job_dir": job.dir.path, "return_to": route.rawValue,
             ]
+            if !speed.isEmpty { receipt["speed"] = speed }
+            if hasInputPatch { receipt["include_dirty"] = true }
+            if !validatedCollect.isEmpty { receipt["collect"] = validatedCollect }
             if let resolvedTargetName {
                 receipt["target"] = resolvedTargetName
             }
@@ -705,7 +822,10 @@ package enum AgentDispatch {
         let actualPromptFile = promptFile ?? job.file("prompt.txt")
         let isRepair = repairAttempt > 0
         var args = try ["-i"] + meta.runner.command()
-        let env = workerEnvironment(args: args)
+        let outDir = job.file("out")
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        var env = workerEnvironment(args: args)
+        env["ODDJOB_OUT_DIR"] = outDir.path
         let extra = meta.extra_dirs.flatMap { ["--add-dir", $0] }
         var stdinPath: String? = nil
         func prompt() throws -> String { try String(contentsOf: actualPromptFile, encoding: .utf8) }
@@ -745,15 +865,16 @@ package enum AgentDispatch {
             let notify = try encoder.encode([currentCLI(), "codex-notify", job.dir.path])
             let codexModel = meta.model.isEmpty ? [] : ["-m", meta.model]
             let codexEffort = meta.effort.isEmpty ? [] : ["-c", "model_reasoning_effort=\"\(meta.effort)\""]
+            let codexSpeed = meta.speed.isEmpty ? [] : ["-c", "service_tier=\"\(meta.speed)\""]
             if isRepair, let threadId = extractCodexThreadId(job) {
                 // codex exec resume does NOT accept -C or --add-dir; cwd is already meta.worktree.
-                args += ["exec", "resume"] + codexModel + codexEffort + [
+                args += ["exec", "resume"] + codexModel + codexEffort + codexSpeed + [
                     "-c", "notify=\(String(decoding: notify, as: UTF8.self))", "--dangerously-bypass-approvals-and-sandbox"
                 ]
                 if meta.skip_git_repo_check { args.append("--skip-git-repo-check") }
                 args += ["-o", output.path, threadId, "-"]
             } else {
-                args += ["exec", "-C", meta.worktree] + codexModel + codexEffort + [
+                args += ["exec", "-C", meta.worktree] + codexModel + codexEffort + codexSpeed + [
                     "-c", "notify=\(String(decoding: notify, as: UTF8.self))", "--dangerously-bypass-approvals-and-sandbox",
                     "-o", output.path
                 ]
@@ -808,7 +929,10 @@ package enum AgentDispatch {
         deadline: Date
     ) throws -> (exitCode: Int, timedOut: Bool) {
         let verifyLog = job.file("verify.log")
-        let env = workerEnvironment(args: [])
+        let outDir = job.file("out")
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        var env = workerEnvironment(args: [])
+        env["ODDJOB_OUT_DIR"] = outDir.path
         let childPid = try spawnProcessGroup(
             executable: "/bin/sh",
             args: ["-c", command],

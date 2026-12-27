@@ -5,9 +5,10 @@ private let help = """
 oddjob launch --job-id ID --repo DIR (--worktree DIR|auto | --new-worktree) --prompt-file FILE
     [--return-to opencode|codex|antigravity|wait] [--session-id ID]
     [--runner codex|claude|dsh|agy|opencode|zcode|mcode|kimi]
-    [--model NAME] [--effort LEVEL] [--timeout SECONDS]
+    [--model NAME] [--effort LEVEL] [--speed fast|standard] [--timeout SECONDS]
     [--verify COMMAND] [--verify-retries 0|1|2] [--verify-timeout SECONDS]
     [--target NAME|tag:TAG|http://...|tcp://...|ssh://...] [--token-file FILE]
+    [--include-dirty] [--collect REL_PATH_OR_GLOB ...]
     [--extra-dir DIR ...] [--jobs-dir DIR] [--git-worktree DIR] [--skip-git-repo-check]
 oddjob list [--all]
 oddjob status JOB_DIR
@@ -56,16 +57,22 @@ private func parseTags(_ raw: String?) -> [String]? {
 
 private func launch(_ arguments: [String]) throws {
     let keys = ["--job-id", "--repo", "--worktree", "--prompt-file", "--session-id", "--return-to",
-                "--runner", "--model", "--effort", "--timeout", "--verify", "--verify-retries",
+                "--runner", "--model", "--effort", "--speed", "--timeout", "--verify", "--verify-retries",
                 "--verify-timeout", "--target", "--token-file", "--jobs-dir", "--git-worktree"]
     var options: [String: String] = [:]
     var extra: [String] = []
+    var collect: [String] = []
+    var includeDirty = false
     var skipGit = false
     var newWorktree = false
     var args = arguments.makeIterator()
     while let token = args.next() {
         if token == "--skip-git-repo-check" {
             skipGit = true
+            continue
+        }
+        if token == "--include-dirty" {
+            includeDirty = true
             continue
         }
         if token == "--new-worktree" {
@@ -75,13 +82,15 @@ private func launch(_ arguments: [String]) throws {
         let pair = token.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
         guard let first = pair.first else { throw WatchError(help) }
         let key = String(first)
-        guard keys.contains(key) || key == "--extra-dir" else {
+        guard keys.contains(key) || key == "--extra-dir" || key == "--collect" else {
             throw WatchError("未知参数：\(key)")
         }
         guard let value = pair.count == 2 ? String(pair[1]) : args.next(),
               !value.hasPrefix("--"), !value.isEmpty else { throw WatchError("参数缺少取值：\(key)") }
         if key == "--extra-dir" {
             extra.append(value)
+        } else if key == "--collect" {
+            collect.append(value)
         } else {
             guard options[key] == nil else { throw WatchError("重复指定参数：\(key)") }
             options[key] = value
@@ -93,7 +102,7 @@ private func launch(_ arguments: [String]) throws {
         }
         options["--worktree"] = "auto"
     }
-    let receipt = try AgentDispatch.launch(options, extra: extra, skipGit: skipGit)
+    let receipt = try AgentDispatch.launch(options, extra: extra, collect: collect, includeDirty: includeDirty, skipGit: skipGit)
     try writeJSON(receipt)
 }
 
