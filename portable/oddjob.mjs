@@ -939,6 +939,28 @@ export function removeTarget(name, opts = {}) {
   writeJSONSecure(filePath, { targets });
 }
 
+export function setTargetRelay(name, relayUrl, opts = {}) {
+  const filePath = getTargetsFilePath(opts);
+  const targets = loadTargets(opts);
+  if (!(name in targets)) {
+    throw new Error(`Target not found: ${name}`);
+  }
+  const existing = targets[name];
+  const raw = String(relayUrl || '').trim();
+  const normalizedRelay = !raw || raw.toLowerCase() === 'none' ? '' : normalizeBaseUrl(raw);
+  if (normalizedRelay && !/^https?:\/\//i.test(normalizedRelay)) {
+    throw new Error(`Invalid relay URL (expected http:// or https://): ${normalizedRelay}`);
+  }
+  const existingLan = Array.isArray(existing.lan_urls) ? existing.lan_urls : [];
+  const next = { ...existing, relay_url: normalizedRelay };
+  if (existingLan.length === 0 && normalizedRelay) {
+    next.url = normalizedRelay;
+  }
+  targets[name] = next;
+  writeJSONSecure(filePath, { targets });
+  return { status: 'updated', name, relay_url: normalizedRelay, lan_urls: existingLan };
+}
+
 export function normalizeBaseUrl(raw) {
   if (!raw) return '';
   let s = String(raw).trim();
@@ -1559,38 +1581,52 @@ export function buildRunnerArgs(
 export function generateServiceSpec(
   platform,
   {
+    role = 'worker',
+    bind = '',
+    tunnel = '',
     nodePath = process.execPath,
     scriptPath = SCRIPT_PATH,
     stateRoot = getStateRoot({ platform }),
     homeDir = os.homedir(),
   } = {}
 ) {
+  const isRelay = role === 'relay';
+  const label = isRelay ? 'dev.openadam.oddjob.relay' : 'dev.openadam.oddjob.worker';
+  const unitName = isRelay ? 'oddjob-relay.service' : 'oddjob-worker.service';
+  const taskName = isRelay ? 'OddjobRelay' : 'OddjobWorker';
+  const serveArgs = isRelay
+    ? [
+        'relay-serve',
+        '--bind',
+        bind || '127.0.0.1:47622',
+        ...(tunnel && tunnel !== 'none' ? ['--tunnel', tunnel] : []),
+      ]
+    : ['worker-serve'];
+
   if (platform === 'darwin') {
-    const plistPath = path.posix.join(
-      homeDir,
-      'Library',
-      'LaunchAgents',
-      'dev.openadam.oddjob.worker.plist'
-    );
-    const logPath = path.posix.join(stateRoot, 'worker.log');
+    const plistPath = path.posix.join(homeDir, 'Library', 'LaunchAgents', `${label}.plist`);
+    const logPath = path.posix.join(stateRoot, isRelay ? 'relay.log' : 'worker.log');
     const xmlEscape = (s) =>
       String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const argLines = [nodePath, scriptPath, ...serveArgs]
+      .map((a) => `    <string>${xmlEscape(a)}</string>`)
+      .join('\n');
     const content = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>dev.openadam.oddjob.worker</string>
+  <string>${label}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${xmlEscape(nodePath)}</string>
-    <string>${xmlEscape(scriptPath)}</string>
-    <string>worker-serve</string>
+${argLines}
   </array>
   <key>EnvironmentVariables</key>
   <dict>
     <key>ODDJOB_HOME</key>
     <string>${xmlEscape(stateRoot)}</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>
@@ -1603,38 +1639,33 @@ export function generateServiceSpec(
 </dict>
 </plist>
 `;
-    return { kind: 'launchd', servicePath: plistPath, content, label: 'dev.openadam.oddjob.worker' };
+    return { kind: 'launchd', servicePath: plistPath, content, label };
   }
   if (platform === 'linux') {
-    const unitPath = path.posix.join(
-      homeDir,
-      '.config',
-      'systemd',
-      'user',
-      'oddjob-worker.service'
-    );
+    const unitPath = path.posix.join(homeDir, '.config', 'systemd', 'user', unitName);
+    const execArgs = serveArgs.map((a) => `"${a}"`).join(' ');
     const content = `[Unit]
-Description=Oddjob Portable E2EE Worker
+Description=${isRelay ? 'Oddjob Portable Blind E2EE Relay' : 'Oddjob Portable E2EE Worker'}
 After=network-online.target
 
 [Service]
 Type=simple
 Environment="ODDJOB_HOME=${stateRoot}"
-ExecStart="${nodePath}" "${scriptPath}" worker-serve
+ExecStart="${nodePath}" "${scriptPath}" ${execArgs}
 Restart=on-failure
 RestartSec=3
 
 [Install]
 WantedBy=default.target
 `;
-    return { kind: 'systemd', servicePath: unitPath, content, unitName: 'oddjob-worker.service' };
+    return { kind: 'systemd', servicePath: unitPath, content, unitName };
   }
   if (platform === 'win32') {
-    const taskName = 'OddjobWorker';
-    const vbsPath = path.win32.join(stateRoot, 'run-worker.vbs');
-    const logPath = path.win32.join(stateRoot, 'worker.log');
+    const vbsPath = path.win32.join(stateRoot, isRelay ? 'run-relay.vbs' : 'run-worker.vbs');
+    const logPath = path.win32.join(stateRoot, isRelay ? 'relay.log' : 'worker.log');
     const vbsEscape = (s) => String(s).replace(/"/g, '""');
-    const rawCmd = `"${nodePath}" "${scriptPath}" worker-serve --state-root "${stateRoot}" --log-file "${logPath}"`;
+    const extraServe = serveArgs.map((a) => (a.includes(' ') ? `"${a}"` : a)).join(' ');
+    const rawCmd = `"${nodePath}" "${scriptPath}" ${extraServe} --state-root "${stateRoot}" --log-file "${logPath}"`;
     const vbsContent = `Set WshShell = CreateObject("WScript.Shell")\r\nWshShell.Run "${vbsEscape(rawCmd)}", 0, False\r\n`;
     const tr = `wscript.exe //B //Nologo "${vbsPath}"`;
     return {
@@ -1643,6 +1674,7 @@ WantedBy=default.target
       vbsPath,
       vbsContent,
       logPath,
+      serveArgs,
       installArgs: ['/Create', '/F', '/TN', taskName, '/SC', 'ONLOGON', '/TR', tr],
       queryArgs: ['/Query', '/TN', taskName],
       uninstallArgs: ['/Delete', '/F', '/TN', taskName],
@@ -1840,10 +1872,77 @@ export function sanitizeRepoKey(repoPath) {
 }
 
 // ============================================================================
-// Blind Relay Server (`relay-serve`)
+// Blind Relay Server (`relay-serve`) & Cloudflare Tunnel Supervision
 // ============================================================================
 
-export async function startBlindRelay({ bind = '0.0.0.0:8787', maxBodyMb = 256 } = {}) {
+export function findCloudflaredExecutable({
+  platform = process.platform,
+  env = process.env,
+  homeDir = os.homedir(),
+  existsFn = (p) => fs.existsSync(p),
+} = {}) {
+  const found = findExecutable('cloudflared', { platform, env, homeDir, existsFn });
+  if (found) return found;
+  if (platform === 'win32') {
+    const prog = env.ProgramFiles || 'C:\\Program Files';
+    const prog86 = env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+    const localApp = env.LOCALAPPDATA || path.win32.join(homeDir, 'AppData', 'Local');
+    const candidates = [
+      path.win32.join(prog, 'cloudflared', 'cloudflared.exe'),
+      path.win32.join(prog86, 'cloudflared', 'cloudflared.exe'),
+      path.win32.join(homeDir, 'scoop', 'shims', 'cloudflared.exe'),
+      path.win32.join(localApp, 'Microsoft', 'WinGet', 'Links', 'cloudflared.exe'),
+    ];
+    for (const c of candidates) {
+      if (existsFn(c)) return c;
+    }
+    return null;
+  }
+  for (const c of ['/opt/homebrew/bin/cloudflared', '/usr/local/bin/cloudflared', '/usr/bin/cloudflared']) {
+    if (existsFn(c)) return c;
+  }
+  return null;
+}
+
+export async function startBlindRelay({
+  bind = '127.0.0.1:47622',
+  maxBodyMb = 256,
+  tunnel = '',
+  stateRoot = getStateRoot(),
+  logFile = null,
+} = {}) {
+  if (logFile) {
+    try {
+      ensureDirSecure(path.dirname(logFile));
+      const logStream = fs.createWriteStream(logFile, { flags: 'a' });
+      const origErr = process.stderr.write.bind(process.stderr);
+      process.stderr.write = (chunk, encoding, cb) => {
+        try { logStream.write(chunk); } catch { /* ignore */ }
+        return origErr(chunk, encoding, cb);
+      };
+    } catch {
+      // ignore log file setup errors
+    }
+  }
+  const normalizedTunnel = String(tunnel || '').trim().toLowerCase();
+  const effectiveTunnel = normalizedTunnel && normalizedTunnel !== 'none' ? normalizedTunnel : '';
+  let cloudflaredBin = null;
+  if (effectiveTunnel) {
+    if (effectiveTunnel !== 'cloudflared') {
+      throw new Error(`Unsupported --tunnel provider: ${effectiveTunnel} (supported: cloudflared)`);
+    }
+    cloudflaredBin = findCloudflaredExecutable();
+    if (!cloudflaredBin) {
+      const hint =
+        process.platform === 'darwin'
+          ? 'brew install cloudflared'
+          : process.platform === 'win32'
+            ? 'winget install Cloudflare.cloudflared'
+            : 'install cloudflared from https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/';
+      throw new Error(`cloudflared not found in PATH (${hint})`);
+    }
+  }
+
   const parsedBind = parseBind(bind, { allowPublic: true });
   if (parsedBind.none) throw new Error('relay-serve requires a valid --bind HOST:PORT');
   const maxBodyBytes = Math.max(1, Number(maxBodyMb) || 256) * 1024 * 1024;
@@ -2276,21 +2375,89 @@ export async function startBlindRelay({ bind = '0.0.0.0:8787', maxBodyMb = 256 }
   const addr = server.address();
   const actualPort = typeof addr === 'object' && addr ? addr.port : parsedBind.port;
   const actualBind = `${parsedBind.host}:${actualPort}`;
+  ensureDirSecure(stateRoot);
+  const relayStatePath = path.join(stateRoot, 'relay-state.json');
+  const relayPidPath = path.join(stateRoot, 'relay-daemon.pid');
+  const writeState = (publicUrl = '') => {
+    writeJSONSecure(relayStatePath, {
+      pid: process.pid,
+      bind: actualBind,
+      port: actualPort,
+      tunnel: effectiveTunnel,
+      public_url: publicUrl,
+      updated_at: Math.floor(Date.now() / 1000),
+    });
+  };
+  writeFileAtomicSecure(relayPidPath, `${process.pid}\n`);
+  writeState('');
+
+  let tunnelChild = null;
+  let tunnelStopped = false;
+  let tunnelRespawnTimer = null;
+  const startTunnel = () => {
+    if (!cloudflaredBin || tunnelStopped) return;
+    const child = spawn(
+      cloudflaredBin,
+      [
+        'tunnel',
+        '--no-autoupdate',
+        '--protocol',
+        'http2',
+        '--url',
+        `http://127.0.0.1:${actualPort}`,
+      ],
+      { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }
+    );
+    tunnelChild = child;
+    let buf = '';
+    let announced = '';
+    const onChunk = (chunk) => {
+      buf += chunk.toString('utf8');
+      if (buf.length > 16384) buf = buf.slice(-8192);
+      const m = buf.match(/https:\/\/[a-zA-Z0-9-]+\.trycloudflare\.com/);
+      if (m && m[0] !== announced) {
+        announced = m[0];
+        writeState(announced);
+        process.stdout.write(JSON.stringify({ status: 'tunnel_ready', public_url: announced }) + '\n');
+      }
+    };
+    child.stdout?.on('data', onChunk);
+    child.stderr?.on('data', onChunk);
+    child.on('exit', () => {
+      if (tunnelChild === child) tunnelChild = null;
+      if (!tunnelStopped) {
+        tunnelRespawnTimer = setTimeout(startTunnel, 2000);
+        tunnelRespawnTimer.unref?.();
+      }
+    });
+  };
+  if (cloudflaredBin) startTunnel();
+
   const ready = {
     status: 'listening',
     bind: actualBind,
     port: actualPort,
     service: 'oddjob-blind-relay',
     protocol: 1,
+    ...(effectiveTunnel ? { tunnel: effectiveTunnel } : {}),
   };
   process.stdout.write(JSON.stringify(ready) + '\n');
 
-  const close = () =>
-    new Promise((resolve) => {
-      clearInterval(sweepTimer);
+  const close = async () => {
+    tunnelStopped = true;
+    if (tunnelRespawnTimer) clearTimeout(tunnelRespawnTimer);
+    if (tunnelChild && tunnelChild.pid) {
+      await terminateSubtree(tunnelChild.pid);
+      tunnelChild = null;
+    }
+    clearInterval(sweepTimer);
+    try { fs.unlinkSync(relayStatePath); } catch { /* ignore */ }
+    try { fs.unlinkSync(relayPidPath); } catch { /* ignore */ }
+    await new Promise((resolve) => {
       server.closeAllConnections?.();
       server.close(() => resolve());
     });
+  };
 
   return { server, port: actualPort, bind: actualBind, close };
 }
@@ -5525,6 +5692,574 @@ async function runWorkerUninstall({ dryRun = false, stateRoot = getStateRoot() }
 }
 
 // ============================================================================
+// Blind Relay Service Lifecycle & Cloudflare Workers Export
+// ============================================================================
+
+async function runRelayInstall({
+  bind = '127.0.0.1:47622',
+  tunnel = '',
+  dryRun = false,
+  stateRoot = getStateRoot(),
+} = {}) {
+  const parsedBind = parseBind(bind, { allowPublic: true });
+  if (parsedBind.none) throw new Error('relay install requires a valid --bind HOST:PORT');
+  const normalizedTunnel = String(tunnel || '').trim().toLowerCase();
+  const effectiveTunnel = normalizedTunnel && normalizedTunnel !== 'none' ? normalizedTunnel : '';
+  const effectiveDryRun = dryRun || process.env.ODDJOB_SERVICE_DRY_RUN === '1';
+
+  if (effectiveTunnel) {
+    if (effectiveTunnel !== 'cloudflared') {
+      throw new Error(`Unsupported --tunnel provider: ${effectiveTunnel} (supported: cloudflared)`);
+    }
+    if (!effectiveDryRun && !findCloudflaredExecutable()) {
+      const hint =
+        process.platform === 'darwin'
+          ? 'brew install cloudflared'
+          : process.platform === 'win32'
+            ? 'winget install Cloudflare.cloudflared'
+            : 'install cloudflared';
+      throw new Error(`cloudflared not found in PATH (${hint})`);
+    }
+  }
+
+  ensureDirSecure(stateRoot);
+  const spec = generateServiceSpec(process.platform, {
+    role: 'relay',
+    bind,
+    tunnel: effectiveTunnel,
+    stateRoot,
+  });
+  const statePath = path.join(stateRoot, 'relay-state.json');
+  const pidPath = path.join(stateRoot, 'relay-daemon.pid');
+  let startedPid = null;
+
+  if (!effectiveDryRun) {
+    try { fs.unlinkSync(statePath); } catch { /* ignore */ }
+    if (spec.kind === 'launchd') {
+      fs.mkdirSync(path.dirname(spec.servicePath), { recursive: true });
+      fs.writeFileSync(spec.servicePath, spec.content, { mode: 0o644 });
+      spawnSync('launchctl', ['unload', spec.servicePath], { stdio: 'ignore' });
+      const res = spawnSync('launchctl', ['load', '-w', spec.servicePath], { encoding: 'utf8' });
+      if (res.status !== 0) {
+        throw new Error(`launchctl load failed: ${(res.stderr || '').trim()}`);
+      }
+    } else if (spec.kind === 'systemd') {
+      fs.mkdirSync(path.dirname(spec.servicePath), { recursive: true });
+      fs.writeFileSync(spec.servicePath, spec.content, { mode: 0o644 });
+      spawnSync('systemctl', ['--user', 'daemon-reload'], { stdio: 'ignore' });
+      const res = spawnSync('systemctl', ['--user', 'enable', '--now', spec.unitName], { encoding: 'utf8' });
+      if (res.status !== 0) {
+        throw new Error(`systemctl enable failed: ${(res.stderr || '').trim()}`);
+      }
+    } else if (spec.kind === 'schtasks') {
+      try {
+        const oldPid = Number(fs.readFileSync(pidPath, 'utf8').trim());
+        if (oldPid > 1 && isPidAlive(oldPid)) await terminateSubtree(oldPid);
+      } catch { /* ignore */ }
+      writeFileAtomicSecure(spec.vbsPath, spec.vbsContent);
+      const res = spawnSync('schtasks', spec.installArgs, { encoding: 'utf8', windowsHide: true });
+      if (res.status !== 0) {
+        throw new Error(`schtasks /Create failed: ${(res.stderr || '').trim()}`);
+      }
+      const child = spawn(
+        process.execPath,
+        [SCRIPT_PATH, ...spec.serveArgs, '--state-root', stateRoot, '--log-file', spec.logPath],
+        {
+          detached: true,
+          windowsHide: true,
+          stdio: 'ignore',
+          env: { ...process.env, ODDJOB_HOME: stateRoot },
+        }
+      );
+      startedPid = child.pid || null;
+      child.unref();
+    }
+  }
+
+  let publicUrl = '';
+  let healthOk = false;
+  if (!effectiveDryRun && effectiveTunnel === 'cloudflared') {
+    const deadline = Date.now() + 30_000;
+    while (Date.now() < deadline) {
+      try {
+        const st = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+        if (st && typeof st.public_url === 'string' && st.public_url.startsWith('https://')) {
+          publicUrl = st.public_url;
+          const h = await httpRequest(`${publicUrl}/v1/relay/health`, { timeoutMs: 4000 });
+          if (h.status === 200) {
+            healthOk = true;
+            break;
+          }
+        }
+      } catch {
+        // wait for tunnel / DNS propagation
+      }
+      await sleep(1000);
+    }
+  }
+
+  const out = {
+    status: effectiveDryRun ? 'configured_dry_run' : 'installed',
+    bind,
+    tunnel: effectiveTunnel,
+    public_url: publicUrl,
+    service: spec.kind,
+    service_path: spec.servicePath || spec.taskName,
+  };
+  if (effectiveTunnel) out.health_ok = healthOk;
+  if (startedPid) out.pid = startedPid;
+  return out;
+}
+
+function runRelayStatus({ stateRoot = getStateRoot() } = {}) {
+  const spec = generateServiceSpec(process.platform, { role: 'relay', stateRoot });
+  let installed = false;
+  if (spec.servicePath) {
+    installed = fs.existsSync(spec.servicePath);
+  } else if (spec.kind === 'schtasks') {
+    const res = spawnSync('schtasks', spec.queryArgs, { stdio: 'ignore', windowsHide: true });
+    installed = res.status === 0;
+  }
+  let state = null;
+  try {
+    state = JSON.parse(fs.readFileSync(path.join(stateRoot, 'relay-state.json'), 'utf8'));
+  } catch { /* ignore */ }
+  let pid = null;
+  let running = false;
+  if (state && Number(state.pid) > 1 && isPidAlive(Number(state.pid))) {
+    pid = Number(state.pid);
+    running = true;
+  } else {
+    try {
+      const p = Number(fs.readFileSync(path.join(stateRoot, 'relay-daemon.pid'), 'utf8').trim());
+      if (p > 1 && isPidAlive(p)) {
+        pid = p;
+        running = true;
+      }
+    } catch { /* ignore */ }
+  }
+  return {
+    installed,
+    running,
+    pid,
+    bind: running && state ? state.bind || '' : '',
+    tunnel: running && state ? state.tunnel || '' : '',
+    public_url: running && state ? state.public_url || '' : '',
+    service: spec.kind,
+    service_path: spec.servicePath || spec.taskName,
+  };
+}
+
+async function runRelayUninstall({ dryRun = false, stateRoot = getStateRoot() } = {}) {
+  const spec = generateServiceSpec(process.platform, { role: 'relay', stateRoot });
+  const effectiveDryRun = dryRun || process.env.ODDJOB_SERVICE_DRY_RUN === '1';
+  const statePath = path.join(stateRoot, 'relay-state.json');
+  const pidPath = path.join(stateRoot, 'relay-daemon.pid');
+  if (!effectiveDryRun) {
+    if (spec.kind === 'launchd') {
+      spawnSync('launchctl', ['unload', spec.servicePath], { stdio: 'ignore' });
+      try { fs.unlinkSync(spec.servicePath); } catch { /* ignore */ }
+    } else if (spec.kind === 'systemd') {
+      spawnSync('systemctl', ['--user', 'disable', '--now', spec.unitName], { stdio: 'ignore' });
+      try { fs.unlinkSync(spec.servicePath); } catch { /* ignore */ }
+      spawnSync('systemctl', ['--user', 'daemon-reload'], { stdio: 'ignore' });
+    } else if (spec.kind === 'schtasks') {
+      try {
+        const oldPid = Number(fs.readFileSync(pidPath, 'utf8').trim());
+        if (oldPid > 1 && isPidAlive(oldPid)) await terminateSubtree(oldPid);
+      } catch { /* ignore */ }
+      spawnSync('schtasks', spec.uninstallArgs, { stdio: 'ignore', windowsHide: true });
+      if (spec.vbsPath) {
+        try { fs.unlinkSync(spec.vbsPath); } catch { /* ignore */ }
+      }
+    }
+    try { fs.unlinkSync(statePath); } catch { /* ignore */ }
+    try { fs.unlinkSync(pidPath); } catch { /* ignore */ }
+  }
+  return {
+    status: effectiveDryRun ? 'uninstalled_dry_run' : 'uninstalled',
+    service: spec.kind,
+    service_path: spec.servicePath || spec.taskName,
+  };
+}
+
+export function exportCloudflareRelay({ dir, name = 'oddjob-relay' } = {}) {
+  if (!dir) throw new Error('relay export-cloudflare requires --dir <DIR>');
+  const safeName = String(name || 'oddjob-relay').trim() || 'oddjob-relay';
+  const outDir = path.resolve(expandTilde(dir));
+  const srcDir = path.join(outDir, 'src');
+  fs.mkdirSync(srcDir, { recursive: true });
+
+  const pkgJson = JSON.stringify(
+    {
+      name: safeName,
+      version: '1.0.0',
+      private: true,
+      type: 'module',
+      scripts: { deploy: 'wrangler deploy' },
+    },
+    null,
+    2
+  ) + '\n';
+
+  const wranglerToml = `name = "${safeName}"
+main = "src/index.mjs"
+compatibility_date = "2026-01-01"
+
+[[durable_objects.bindings]]
+name = "RELAY"
+class_name = "OddjobRelayDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["OddjobRelayDO"]
+`;
+
+  const workerJs = `// Oddjob Blind E2EE Relay (Cloudflare Workers Free Tier + SQLite Durable Object)
+// Sees only OJE1 authenticated ciphertext and Ed25519 self-certifying poll headers.
+const MAX_BODY_BYTES = 32 * 1024 * 1024;
+const MAX_PAIR_BYTES = 16 * 1024;
+const MAX_PAIR_SLOTS = 1024;
+const OJE1_MIN_LEN = 4 + 16 + 16 + 32 + 12 + 16;
+
+function jsonResp(status, obj) {
+  return new Response(JSON.stringify(obj), {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8' },
+  });
+}
+
+function validHex(s, len) {
+  return typeof s === 'string' && s.length === len && /^[0-9a-f]+$/.test(s);
+}
+
+function toHex(bytes) {
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, '0');
+  return out;
+}
+
+function fromB64Url(str) {
+  const pad = (4 - (str.length % 4)) % 4;
+  const b64 = str.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat(pad);
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function verifyPollAuth(device, headerVal) {
+  if (!validHex(device, 32) || typeof headerVal !== 'string') return false;
+  const parts = headerVal.trim().split('.');
+  if (parts.length !== 3) return false;
+  const [signPubStr, tsStr, sigStr] = parts;
+  if (!/^\\d+$/.test(tsStr)) return false;
+  const ts = Number(tsStr);
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!Number.isFinite(ts) || Math.abs(nowSec - ts) > 300) return false;
+  let pubBytes, sigBytes;
+  try {
+    pubBytes = fromB64Url(signPubStr);
+    sigBytes = fromB64Url(sigStr);
+  } catch {
+    return false;
+  }
+  if (pubBytes.length !== 32 || sigBytes.length !== 64) return false;
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', pubBytes));
+  if (toHex(hash.subarray(0, 16)) !== device) return false;
+  try {
+    const key = await crypto.subtle.importKey('raw', pubBytes, { name: 'Ed25519' }, false, ['verify']);
+    const msg = new TextEncoder().encode(\`oddjob-relay-poll-v1:\${device}:\${tsStr}\`);
+    return await crypto.subtle.verify({ name: 'Ed25519' }, key, sigBytes, msg);
+  } catch {
+    return false;
+  }
+}
+
+export class OddjobRelayDO {
+  constructor(state, env) {
+    this.state = state;
+    this.env = env;
+    this.pairSlots = new Map();
+    this.deviceQueues = new Map();
+    this.pollWaiters = new Map();
+    this.results = new Map();
+  }
+
+  sweep() {
+    const now = Date.now();
+    for (const [id, slot] of this.pairSlots) {
+      if (slot.expiresAt <= now) {
+        for (const w of slot.waiters) w(null);
+        slot.waiters.clear();
+        this.pairSlots.delete(id);
+      }
+    }
+    for (const [dev, q] of this.deviceQueues) {
+      const fresh = q.filter((x) => x.expiresAt > now);
+      if (fresh.length === 0) this.deviceQueues.delete(dev);
+      else this.deviceQueues.set(dev, fresh);
+    }
+    for (const [reqId, entry] of this.results) {
+      if (entry.expiresAt <= now) {
+        for (const w of entry.waiters) w(null);
+        entry.waiters.clear();
+        this.results.delete(reqId);
+      }
+    }
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    const method = request.method.toUpperCase();
+    const pathname = url.pathname;
+    this.sweep();
+
+    if (method === 'GET' && (pathname === '/v1/relay/health' || pathname === '/health')) {
+      return jsonResp(200, { ok: true, protocol: 1, service: 'oddjob-blind-relay' });
+    }
+
+    const pairMatch = pathname.match(/^\\/v1\\/pair\\/slots\\/([0-9a-f]{24})\\/(offer|accept)$/);
+    if (pairMatch) {
+      const slotId = pairMatch[1];
+      const kind = pairMatch[2];
+      const now = Date.now();
+      if (kind === 'offer' && method === 'POST') {
+        const buf = new Uint8Array(await request.arrayBuffer());
+        if (buf.byteLength > MAX_PAIR_BYTES) return jsonResp(413, { ok: false, error: 'payload too large' });
+        let payload;
+        try { payload = JSON.parse(new TextDecoder().decode(buf)); } catch { return jsonResp(400, { ok: false, error: 'invalid JSON' }); }
+        if (!payload || typeof payload.sealed_offer !== 'string' || !payload.sealed_offer) {
+          return jsonResp(400, { ok: false, error: 'missing sealed_offer' });
+        }
+        if (!this.pairSlots.has(slotId) && this.pairSlots.size >= MAX_PAIR_SLOTS) {
+          return jsonResp(429, { ok: false, error: 'pairing slot capacity reached' });
+        }
+        const ttlSec = Math.max(10, Math.min(900, Number(payload.ttl_sec) || 300));
+        this.pairSlots.set(slotId, { sealed_offer: payload.sealed_offer, sealed_accept: null, expiresAt: now + ttlSec * 1000, waiters: new Set() });
+        return jsonResp(200, { ok: true, slot_id: slotId, expires_in: ttlSec });
+      }
+      if (kind === 'offer' && method === 'GET') {
+        const slot = this.pairSlots.get(slotId);
+        if (!slot || slot.expiresAt <= now) return jsonResp(404, { ok: false, error: 'slot not found' });
+        return jsonResp(200, { ok: true, slot_id: slotId, sealed_offer: slot.sealed_offer });
+      }
+      if (kind === 'accept' && method === 'POST') {
+        const buf = new Uint8Array(await request.arrayBuffer());
+        if (buf.byteLength > MAX_PAIR_BYTES) return jsonResp(413, { ok: false, error: 'payload too large' });
+        let payload;
+        try { payload = JSON.parse(new TextDecoder().decode(buf)); } catch { return jsonResp(400, { ok: false, error: 'invalid JSON' }); }
+        if (!payload || typeof payload.sealed_accept !== 'string' || !payload.sealed_accept) {
+          return jsonResp(400, { ok: false, error: 'missing sealed_accept' });
+        }
+        const slot = this.pairSlots.get(slotId);
+        if (!slot || slot.expiresAt <= now) return jsonResp(404, { ok: false, error: 'slot not found' });
+        if (slot.sealed_accept) return jsonResp(409, { ok: false, error: 'slot already accepted' });
+        slot.sealed_accept = payload.sealed_accept;
+        for (const w of slot.waiters) w(slot.sealed_accept);
+        slot.waiters.clear();
+        return jsonResp(200, { ok: true, slot_id: slotId });
+      }
+      if (kind === 'accept' && method === 'GET') {
+        const slot = this.pairSlots.get(slotId);
+        if (!slot || slot.expiresAt <= now) return jsonResp(404, { ok: false, error: 'slot not found' });
+        if (slot.sealed_accept) return jsonResp(200, { ok: true, slot_id: slotId, sealed_accept: slot.sealed_accept });
+        const waitSec = Math.max(0, Math.min(25, Number(url.searchParams.get('wait')) || 0));
+        if (waitSec <= 0) return jsonResp(202, { ok: true, pending: true });
+        const accepted = await new Promise((resolve) => {
+          const finish = (val) => { clearTimeout(t); slot.waiters.delete(finish); resolve(val); };
+          const t = setTimeout(() => finish(null), waitSec * 1000);
+          slot.waiters.add(finish);
+        });
+        if (accepted) return jsonResp(200, { ok: true, slot_id: slotId, sealed_accept: accepted });
+        return jsonResp(202, { ok: true, pending: true });
+      }
+    }
+
+    if (method === 'POST' && pathname === '/v1/relay/call') {
+      const to = url.searchParams.get('to') || '';
+      const reqId = url.searchParams.get('req') || '';
+      const waitSec = Math.max(0, Math.min(25, Number(url.searchParams.get('wait')) || 0));
+      if (!validHex(to, 32) || !validHex(reqId, 32)) return jsonResp(400, { ok: false, error: 'invalid to or req' });
+      const body = new Uint8Array(await request.arrayBuffer());
+      if (body.byteLength > MAX_BODY_BYTES) return jsonResp(413, { ok: false, error: 'payload too large' });
+      if (
+        body.byteLength < OJE1_MIN_LEN ||
+        body[0] !== 0x4f || body[1] !== 0x4a || body[2] !== 0x45 || body[3] !== 0x31 ||
+        toHex(body.subarray(20, 36)) !== to
+      ) {
+        return jsonResp(400, { ok: false, error: 'invalid OJE1 envelope' });
+      }
+      const now = Date.now();
+      const entry = { reply: null, expiresAt: now + 120_000, waiters: new Set() };
+      this.results.set(reqId, entry);
+      const pollers = this.pollWaiters.get(to);
+      let delivered = false;
+      if (pollers && pollers.length > 0) {
+        while (pollers.length > 0) {
+          const p = pollers.shift();
+          if (p.deliver({ reqId, payload: body })) { delivered = true; break; }
+        }
+        if (pollers.length === 0) this.pollWaiters.delete(to);
+      }
+      if (!delivered) {
+        const q = this.deviceQueues.get(to) || [];
+        q.push({ reqId, payload: body, expiresAt: now + 120_000 });
+        this.deviceQueues.set(to, q);
+      }
+      if (entry.reply) {
+        const r = entry.reply;
+        this.results.delete(reqId);
+        return new Response(r, { status: 200, headers: { 'content-type': 'application/x-oddjob-e2ee' } });
+      }
+      if (waitSec <= 0) return jsonResp(202, { ok: true, pending: true, req: reqId });
+      const replyBuf = await new Promise((resolve) => {
+        const finish = (val) => { clearTimeout(t); entry.waiters.delete(finish); resolve(val); };
+        const t = setTimeout(() => finish(null), waitSec * 1000);
+        entry.waiters.add(finish);
+      });
+      if (replyBuf) {
+        this.results.delete(reqId);
+        return new Response(replyBuf, { status: 200, headers: { 'content-type': 'application/x-oddjob-e2ee' } });
+      }
+      return jsonResp(202, { ok: true, pending: true, req: reqId });
+    }
+
+    if (method === 'GET' && pathname === '/v1/relay/result') {
+      const reqId = url.searchParams.get('req') || '';
+      const waitSec = Math.max(0, Math.min(25, Number(url.searchParams.get('wait')) || 0));
+      if (!validHex(reqId, 32)) return jsonResp(400, { ok: false, error: 'invalid req' });
+      const entry = this.results.get(reqId);
+      if (!entry || entry.expiresAt <= Date.now()) {
+        this.results.delete(reqId);
+        return jsonResp(404, { ok: false, error: 'request not found' });
+      }
+      if (entry.reply) {
+        const r = entry.reply;
+        this.results.delete(reqId);
+        return new Response(r, { status: 200, headers: { 'content-type': 'application/x-oddjob-e2ee' } });
+      }
+      if (waitSec <= 0) return jsonResp(202, { ok: true, pending: true });
+      const replyBuf = await new Promise((resolve) => {
+        const finish = (val) => { clearTimeout(t); entry.waiters.delete(finish); resolve(val); };
+        const t = setTimeout(() => finish(null), waitSec * 1000);
+        entry.waiters.add(finish);
+      });
+      if (replyBuf) {
+        this.results.delete(reqId);
+        return new Response(replyBuf, { status: 200, headers: { 'content-type': 'application/x-oddjob-e2ee' } });
+      }
+      return jsonResp(202, { ok: true, pending: true });
+    }
+
+    if (method === 'GET' && pathname === '/v1/relay/poll') {
+      const device = url.searchParams.get('device') || '';
+      const waitSec = Math.max(0, Math.min(25, Number(url.searchParams.get('wait')) || 0));
+      const ok = await verifyPollAuth(device, request.headers.get('x-oddjob-poll-auth') || '');
+      if (!ok) return jsonResp(401, { ok: false, error: 'invalid poll auth' });
+      const q = this.deviceQueues.get(device);
+      const now = Date.now();
+      if (q && q.length > 0) {
+        while (q.length > 0) {
+          const item = q.shift();
+          if (item.expiresAt > now) {
+            if (q.length === 0) this.deviceQueues.delete(device);
+            return new Response(item.payload, {
+              status: 200,
+              headers: { 'content-type': 'application/x-oddjob-e2ee', 'x-oddjob-req-id': item.reqId },
+            });
+          }
+        }
+        this.deviceQueues.delete(device);
+      }
+      if (waitSec <= 0) return new Response(null, { status: 204 });
+      const item = await new Promise((resolve) => {
+        let done = false;
+        const waiter = {
+          deliver(val) {
+            if (done) return false;
+            done = true;
+            clearTimeout(t);
+            remove();
+            resolve(val);
+            return true;
+          },
+        };
+        const remove = () => {
+          const list = this.pollWaiters.get(device);
+          if (!list) return;
+          const idx = list.indexOf(waiter);
+          if (idx !== -1) list.splice(idx, 1);
+          if (list.length === 0) this.pollWaiters.delete(device);
+        };
+        const t = setTimeout(() => {
+          if (done) return;
+          done = true;
+          remove();
+          resolve(null);
+        }, waitSec * 1000);
+        const list = this.pollWaiters.get(device) || [];
+        list.push(waiter);
+        this.pollWaiters.set(device, list);
+      });
+      if (item) {
+        return new Response(item.payload, {
+          status: 200,
+          headers: { 'content-type': 'application/x-oddjob-e2ee', 'x-oddjob-req-id': item.reqId },
+        });
+      }
+      return new Response(null, { status: 204 });
+    }
+
+    if (method === 'POST' && pathname === '/v1/relay/reply') {
+      const reqId = url.searchParams.get('req') || '';
+      if (!validHex(reqId, 32)) return jsonResp(400, { ok: false, error: 'invalid req' });
+      const body = new Uint8Array(await request.arrayBuffer());
+      if (body.byteLength > MAX_BODY_BYTES) return jsonResp(413, { ok: false, error: 'payload too large' });
+      if (body.byteLength < OJE1_MIN_LEN || body[0] !== 0x4f || body[1] !== 0x4a || body[2] !== 0x45 || body[3] !== 0x31) {
+        return jsonResp(400, { ok: false, error: 'invalid OJE1 reply' });
+      }
+      const now = Date.now();
+      let entry = this.results.get(reqId);
+      if (!entry) {
+        entry = { reply: body, expiresAt: now + 120_000, waiters: new Set() };
+        this.results.set(reqId, entry);
+      } else {
+        entry.reply = body;
+        entry.expiresAt = now + 120_000;
+        if (entry.waiters.size > 0) {
+          const first = entry.waiters.values().next().value;
+          first(body);
+        }
+      }
+      return jsonResp(200, { ok: true, req: reqId });
+    }
+
+    return jsonResp(404, { ok: false, error: 'not found' });
+  }
+}
+
+export default {
+  async fetch(request, env) {
+    const id = env.RELAY.idFromName('global');
+    return env.RELAY.get(id).fetch(request);
+  },
+};
+`;
+
+  fs.writeFileSync(path.join(outDir, 'package.json'), pkgJson, 'utf8');
+  fs.writeFileSync(path.join(outDir, 'wrangler.toml'), wranglerToml, 'utf8');
+  fs.writeFileSync(path.join(srcDir, 'index.mjs'), workerJs, 'utf8');
+  return {
+    status: 'exported',
+    dir: outDir,
+    worker_name: safeName,
+    files: ['package.json', 'wrangler.toml', 'src/index.mjs'],
+    deploy_hint: `cd "${outDir}" && npx --yes wrangler deploy`,
+  };
+}
+
+// ============================================================================
 // Self-Test Helper for Cross-Platform (Windows) Path / PATHEXT / Taskkill Logic
 // ============================================================================
 
@@ -5620,7 +6355,11 @@ const HELP_TEXT = `Oddjob Portable Cross-Platform CLI (Protocol v1, E2EE OJE1)
 
 Usage:
   oddjob identity
-  oddjob relay-serve [--bind HOST:PORT] [--max-body-mb N]
+  oddjob relay install [--bind 127.0.0.1:47622] [--tunnel cloudflared] [--dry-run]
+  oddjob relay status
+  oddjob relay uninstall [--dry-run]
+  oddjob relay export-cloudflare --dir DIR [--name oddjob-relay]
+  oddjob relay-serve [--bind HOST:PORT] [--max-body-mb N] [--tunnel cloudflared]
   oddjob worker-serve [--bind private:47621|IP:PORT|none] [--relay URL] [--token-file FILE] [--root DIR] [--slots N]
   oddjob worker pair [--relay URL] [--bind private:47621|none] [--lan-url URL] [--slots N] [--tags a,b] [--ttl 300]
   oddjob worker install [--bind private:47621] [--relay URL] [--slots N] [--tags a,b] [--dry-run]
@@ -5629,6 +6368,7 @@ Usage:
   oddjob worker peers
   oddjob target pair <PAIR_CODE> --name <ALIAS> [--slots N] [--tags a,b]
   oddjob pair <PAIR_CODE> --name <ALIAS> [--slots N] [--tags a,b]
+  oddjob target set-relay <NAME> <RELAY_URL|none>
   oddjob target remove <NAME>
   oddjob targets
   oddjob launch --job-id ID --repo DIR (--new-worktree|--worktree DIR|auto) --prompt-file FILE
@@ -5721,11 +6461,20 @@ async function main() {
 
   if (cmd === 'relay-serve') {
     const { opts } = parseFlags(args.slice(1), {
-      valueFlags: ['--bind', '--max-body-mb'],
+      valueFlags: ['--bind', '--max-body-mb', '--tunnel', '--state-root', '--log-file'],
     });
+    const resolvedStateRoot = opts['--state-root']
+      ? path.resolve(expandTilde(opts['--state-root']))
+      : getStateRoot();
+    if (opts['--state-root']) {
+      process.env.ODDJOB_HOME = resolvedStateRoot;
+    }
     const relay = await startBlindRelay({
-      bind: opts['--bind'] || '0.0.0.0:8787',
+      bind: opts['--bind'] || '127.0.0.1:47622',
       maxBodyMb: opts['--max-body-mb'] ? Number(opts['--max-body-mb']) : 256,
+      tunnel: opts['--tunnel'] || '',
+      stateRoot: resolvedStateRoot,
+      logFile: opts['--log-file'] || null,
     });
     const shutdown = async () => {
       await relay.close();
@@ -5734,6 +6483,40 @@ async function main() {
     process.on('SIGINT', shutdown);
     process.on('SIGTERM', shutdown);
     return;
+  }
+
+  if (cmd === 'relay') {
+    const sub = args[1];
+    if (sub === 'install') {
+      const { opts } = parseFlags(args.slice(2), {
+        valueFlags: ['--bind', '--tunnel'],
+        boolFlags: ['--dry-run'],
+      });
+      const out = await runRelayInstall({
+        bind: opts['--bind'] || '127.0.0.1:47622',
+        tunnel: opts['--tunnel'] || '',
+        dryRun: Boolean(opts['--dry-run']),
+      });
+      process.stdout.write(JSON.stringify(out) + '\n');
+      return;
+    }
+    if (sub === 'status') {
+      process.stdout.write(JSON.stringify(runRelayStatus()) + '\n');
+      return;
+    }
+    if (sub === 'uninstall') {
+      const { opts } = parseFlags(args.slice(2), { boolFlags: ['--dry-run'] });
+      process.stdout.write(JSON.stringify(await runRelayUninstall({ dryRun: Boolean(opts['--dry-run']) })) + '\n');
+      return;
+    }
+    if (sub === 'export-cloudflare') {
+      const { opts } = parseFlags(args.slice(2), { valueFlags: ['--dir', '--name'] });
+      process.stdout.write(
+        JSON.stringify(exportCloudflareRelay({ dir: opts['--dir'], name: opts['--name'] || 'oddjob-relay' })) + '\n'
+      );
+      return;
+    }
+    throw new Error(`Unknown relay subcommand: ${sub || ''}`);
   }
 
   if (cmd === 'worker-serve') {
@@ -5826,6 +6609,14 @@ async function main() {
       slots: opts['--slots'] !== undefined ? Number(opts['--slots']) : null,
       tags: opts['--tags'] !== undefined ? parseTags(opts['--tags']) : null,
     });
+    return;
+  }
+
+  if (cmd === 'target' && args[1] === 'set-relay') {
+    const name = args[2];
+    const relayUrl = args[3];
+    if (!name || !relayUrl) throw new Error('target set-relay requires <NAME> <RELAY_URL|none>');
+    process.stdout.write(JSON.stringify(setTargetRelay(name, relayUrl)) + '\n');
     return;
   }
 

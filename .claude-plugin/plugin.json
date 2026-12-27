@@ -1,7 +1,7 @@
 {
   "name": "oddjob",
-  "version": "0.8.1",
-  "description": "Cross-shell macOS coding agent CLI supervisor: dispatch heavy tasks to isolated Git worktrees across Claude Code, Codex, DeepSeek Harness, Antigravity, OpenCode, Kimi, MiniMax, and ZCode with zero-polling flock barriers and 0-token verification repair.",
+  "version": "0.8.2",
+  "description": "Cross-shell coding agent CLI supervisor (native macOS + Windows/Linux zero-dependency Node 22+ portable runtime): dispatch heavy tasks locally or across networks with zero-account E2EE pairing and Agent-friendly self-hosted blind relays into isolated Git worktrees across Claude Code, Codex, DeepSeek Harness, Antigravity, OpenCode, Kimi, MiniMax, and ZCode.",
   "author": {
     "name": "OpenAdam",
     "email": "oldcloudwong@gmail.com",

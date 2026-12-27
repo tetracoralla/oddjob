@@ -17,7 +17,7 @@ command -v oddjob || test -x "$HOME/.local/bin/oddjob"
 
 If missing, ask the user before installing, then install either from the latest GitHub Release or from source:
 
-- **Prebuilt app (recommended)**: download `Oddjob-v0.8.1-macos-arm64.zip` from `https://github.com/tetracoralla/oddjob/releases/latest`, unzip `Oddjob.app` into `~/Applications/Oddjob.app`, and symlink:
+- **Prebuilt app (recommended)**: download `Oddjob-v0.8.2-macos-arm64.zip` from `https://github.com/tetracoralla/oddjob/releases/latest`, unzip `Oddjob.app` into `~/Applications/Oddjob.app`, and symlink:
   ```sh
   mkdir -p ~/.local/bin
   ln -sfn "$HOME/Applications/Oddjob.app/Contents/Helpers/oddjob" "$HOME/.local/bin/oddjob"
@@ -57,11 +57,14 @@ Key commands & flags:
   - Clean cancel (reaps full process group, returns exit 130 to `wait`, no push callback): `~/.local/bin/oddjob cancel "$JOB_DIR"` (or `$JOB_ID`)
   - Acknowledge finished/failed job: `~/.local/bin/oddjob ack "$JOB_DIR"` (`$JOB_ID` or `--all`; removing a dedicated worktree also auto-archives)
 - **Zero-account E2EE cross-network dispatch (`--target`) & Windows/Linux portable runtime (`portable/oddjob.mjs`)**:
+  - Self-hosted zero-domain blind relay (Agent-friendly, no central cloud server required):
+    - Instant zero-account HTTPS tunnel: `oddjob relay install --tunnel cloudflared` (returns `public_url`; `oddjob relay status` / `oddjob relay uninstall`).
+    - Permanent free 24/7 `*.workers.dev` edge relay: `oddjob relay export-cloudflare --dir ./oddjob-relay && cd ./oddjob-relay && npx --yes wrangler deploy`.
+    - Any SSH VPS: `oddjob relay install --bind 0.0.0.0:47622` (or foreground `oddjob relay-serve [--bind HOST:PORT] [--tunnel cloudflared]`).
   - Worker setup: `oddjob worker install [--bind private:47621] [--relay URL] [--slots N] [--tags a,b]`, `oddjob worker status`, `oddjob worker uninstall`, `oddjob worker pair [--relay URL] [--tags a,b]` (outputs an `oj1:...` pair code).
-  - Client pairing & discovery: `oddjob target pair <PAIR_CODE> --name <ALIAS>` (or `oddjob pair ...`), `oddjob targets` (shows online status, runners, and `lan`/`relay` transport), `oddjob target remove <NAME>`.
-  - Self-hosted blind relay: `oddjob relay-serve [--bind HOST:PORT]` (forwards `OJE1` ciphertext only; automatic LAN-first → blind-relay failover).
+  - Client pairing, relay rotation & discovery: `oddjob target pair <PAIR_CODE> --name <ALIAS>` (or `oddjob pair ...`), `oddjob target set-relay <NAME> <RELAY_URL|none>`, `oddjob targets` (shows online status, runners, and `lan`/`relay` transport), `oddjob target remove <NAME>`.
   - Remote launch: pass `--target <ALIAS|tag:TAG>` to `oddjob launch` (Git bundle syncs automatically and commits fast-forward back into the local worktree on completion).
-  - Windows / Linux hosts run the exact same commands via `node portable/oddjob.mjs ...` (state root `%LOCALAPPDATA%\Oddjob` on Windows, `~/.local/state/oddjob` on POSIX, `ODDJOB_HOME` override).
+  - Windows / Linux hosts install directly from GitHub (`npm install -g github:tetracoralla/oddjob`, Node 22+) or run `node portable/oddjob.mjs ...` (state root `%LOCALAPPDATA%\Oddjob` on Windows, `~/.local/state/oddjob` on POSIX, `ODDJOB_HOME` override).
 
 ### Supported Runners
 

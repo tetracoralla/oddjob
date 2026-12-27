@@ -1,7 +1,7 @@
 {
   "name": "oddjob",
-  "version": "0.8.1",
-  "description": "Dispatch and supervise headless coding agent CLIs in isolated Git worktrees on macOS with zero-polling flock barriers and 0-token verification repair.",
+  "version": "0.8.2",
+  "description": "Dispatch and supervise headless coding agent CLIs in isolated Git worktrees locally or across networks (macOS, Windows, and Linux) with zero-polling flock barriers, 0-token verification repair, and zero-account E2EE pairing.",
   "author": {
     "name": "OpenAdam",
     "email": "oldcloudwong@gmail.com",
@@ -21,7 +21,7 @@
   ],
   "interface": {
     "displayName": "Oddjob",
-    "shortDescription": "Cross-shell coding agent CLI supervisor for macOS",
+    "shortDescription": "Cross-shell coding agent CLI supervisor for macOS, Windows & Linux",
     "longDescription": "Delegate heavy coding, verification, and cross-model review slices to headless coding CLIs (Codex, Claude Code, DeepSeek Harness, Antigravity, OpenCode, Kimi, MiniMax, ZCode) in isolated Git worktrees with zero-polling flock barriers and 0-token warm-continue repair.",
     "developerName": "OpenAdam",
     "category": "Developer Tools",

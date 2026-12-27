@@ -12,6 +12,7 @@ End-to-end & protocol verification suite for portable/oddjob.mjs:
 
 import json
 import os
+import shlex
 import shutil
 import signal
 import stat
@@ -953,6 +954,195 @@ console.log('AUTOCRLF_OK');
     print("  OK")
 
 
+def test_10_agent_friendly_self_hosted_relay(tmp: Path, procs):
+    print("[10/10] Agent-friendly self-hosted relay (cloudflared supervision + SIGTERM cleanup, Cloudflare Worker DO export, target set-relay)...")
+    # 10a. Mock cloudflared child supervision & SIGTERM cleanup (Node portable + optional Swift CLI)
+    mock_bin = tmp / "mock-cf-bin"
+    mock_bin.mkdir(parents=True, exist_ok=True)
+    cf_pid_file = tmp / "mock-cf.pid"
+    mock_cf = mock_bin / "cloudflared"
+    mock_cf.write_text(
+        f"#!/bin/sh\necho $$ > {shlex.quote(str(cf_pid_file))}\n"
+        f"echo 'INF +--------------------------------------------------------------------------------------------+' >&2\n"
+        f"echo 'INF |  Your quick Tunnel has been created! Visit it at:                                          |' >&2\n"
+        f"echo 'INF |  https://unit-test-tunnel.trycloudflare.com                                                |' >&2\n"
+        f"sleep 60\n",
+        encoding="utf-8",
+    )
+    os.chmod(mock_cf, 0o755)
+
+    def verify_tunnel_lifecycle(cmd_args, home_dir: Path):
+        if cf_pid_file.exists():
+            cf_pid_file.unlink()
+        env = os.environ.copy()
+        env["ODDJOB_HOME"] = str(home_dir)
+        env["PATH"] = f"{mock_bin}{os.pathsep}{env.get('PATH', '')}"
+        p = subprocess.Popen(cmd_args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+        procs.append(p)
+        ready_line = p.stdout.readline()
+        ready = json.loads(ready_line)
+        assert ready["status"] == "listening" and ready.get("tunnel") == "cloudflared", ready
+
+        state_file = home_dir / "relay-state.json"
+        deadline = time.time() + 10
+        state_obj = None
+        while time.time() < deadline:
+            if state_file.is_file():
+                try:
+                    cand = json.loads(state_file.read_text(encoding="utf-8"))
+                    if cand.get("public_url") == "https://unit-test-tunnel.trycloudflare.com":
+                        state_obj = cand
+                        break
+                except Exception:
+                    pass
+            time.sleep(0.1)
+        assert state_obj is not None, f"relay-state.json missing public_url: {state_file.read_text() if state_file.exists() else 'missing'}"
+        cf_pid = int(cf_pid_file.read_text(encoding="utf-8").strip())
+        p.send_signal(signal.SIGTERM)
+        p.wait(timeout=10)
+        # Ensure mock cloudflared child was terminated cleanly (no orphan)
+        dead_deadline = time.time() + 5
+        alive = True
+        while time.time() < dead_deadline:
+            try:
+                os.kill(cf_pid, 0)
+                time.sleep(0.1)
+            except OSError:
+                alive = False
+                break
+        assert not alive, f"cloudflared child PID {cf_pid} survived SIGTERM!"
+        assert not state_file.exists(), "relay-state.json should be cleaned up on SIGTERM"
+
+    verify_tunnel_lifecycle(
+        ["node", str(PORTABLE), "relay-serve", "--bind", "127.0.0.1:0", "--tunnel", "cloudflared"],
+        tmp / "node-tunnel-home",
+    )
+
+    # Node relay install/status/uninstall dry-run
+    dry_env = {"ODDJOB_HOME": str(tmp / "node-relay-dry")}
+    ri = json.loads(run_cli(["relay", "install", "--bind", "127.0.0.1:47622", "--tunnel", "cloudflared", "--dry-run"], env=dry_env).stdout)
+    assert ri["status"] == "configured_dry_run" and ri["tunnel"] == "cloudflared"
+    rs = json.loads(run_cli(["relay", "status"], env=dry_env).stdout)
+    assert rs["running"] is False
+    ru = json.loads(run_cli(["relay", "uninstall", "--dry-run"], env=dry_env).stdout)
+    assert ru["status"] == "uninstalled_dry_run"
+
+    # 10b. Cloudflare Workers Free-Tier Durable Object export + real protocol execution test
+    cf_dir = tmp / "cf-relay-node"
+    exp = json.loads(run_cli(["relay", "export-cloudflare", "--dir", str(cf_dir), "--name", "test-oddjob-relay"]).stdout)
+    assert exp["status"] == "exported"
+    assert "new_sqlite_classes = [\"OddjobRelayDO\"]" in (cf_dir / "wrangler.toml").read_text(encoding="utf-8")
+    cf_test_script = f"""
+import assert from 'node:assert/strict';
+import {{ OddjobRelayDO }} from {json.dumps((cf_dir / 'src' / 'index.mjs').as_uri())};
+import * as oj from {json.dumps(PORTABLE.as_uri())};
+
+const relay = new OddjobRelayDO({{}}, {{}});
+const h = await relay.fetch(new Request('https://relay.test/v1/relay/health'));
+assert.equal(h.status, 200);
+assert.equal((await h.json()).ok, true);
+
+// Pairing slot round-trip
+const slotId = '0123456789abcdef01234567';
+const p1 = await relay.fetch(new Request(`https://relay.test/v1/pair/slots/${{slotId}}/offer`, {{
+  method: 'POST', body: JSON.stringify({{ sealed_offer: 'abc123', ttl_sec: 60 }})
+}}));
+assert.equal(p1.status, 200);
+const g1 = await relay.fetch(new Request(`https://relay.test/v1/pair/slots/${{slotId}}/offer`));
+assert.equal((await g1.json()).sealed_offer, 'abc123');
+const p2 = await relay.fetch(new Request(`https://relay.test/v1/pair/slots/${{slotId}}/accept`, {{
+  method: 'POST', body: JSON.stringify({{ sealed_accept: 'def456' }})
+}}));
+assert.equal(p2.status, 200);
+const g2 = await relay.fetch(new Request(`https://relay.test/v1/pair/slots/${{slotId}}/accept`));
+assert.equal((await g2.json()).sealed_accept, 'def456');
+
+// Real OJE1 + Ed25519 poll auth round-trip
+const alice = oj.loadOrCreateIdentity({json.dumps(str(tmp / 'cf-alice'))});
+const bob = oj.loadOrCreateIdentity({json.dumps(str(tmp / 'cf-bob'))});
+const reqId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+const envBuf = oj.sealOJE1({{
+  senderIdentity: alice,
+  recipientDeviceId: bob.device_id,
+  recipientEncPubRaw: oj.b64uDecode(bob.enc_pub),
+  plaintextBuf: Buffer.from(JSON.stringify({{ op: 'ping' }})),
+}});
+const callProm = relay.fetch(new Request(`https://relay.test/v1/relay/call?to=${{bob.device_id}}&req=${{reqId}}&wait=5`, {{
+  method: 'POST', body: envBuf
+}}));
+const badPoll = await relay.fetch(new Request(`https://relay.test/v1/relay/poll?device=${{bob.device_id}}&wait=0`, {{
+  headers: {{ 'x-oddjob-poll-auth': 'v1.0.bad.bad' }}
+}}));
+assert.equal(badPoll.status, 401);
+const goodPoll = await relay.fetch(new Request(`https://relay.test/v1/relay/poll?device=${{bob.device_id}}&wait=2`, {{
+  headers: {{ 'x-oddjob-poll-auth': oj.buildPollAuthHeader(bob) }}
+}}));
+assert.equal(goodPoll.status, 200);
+assert.equal(goodPoll.headers.get('x-oddjob-req-id'), reqId);
+const polledBuf = Buffer.from(await goodPoll.arrayBuffer());
+assert.deepEqual(polledBuf, envBuf);
+
+const replyBuf = oj.sealOJE1({{
+  senderIdentity: bob,
+  recipientDeviceId: alice.device_id,
+  recipientEncPubRaw: oj.b64uDecode(alice.enc_pub),
+  plaintextBuf: Buffer.from(JSON.stringify({{ ok: true }})),
+}});
+const repRes = await relay.fetch(new Request(`https://relay.test/v1/relay/reply?req=${{reqId}}`, {{
+  method: 'POST', body: replyBuf
+}}));
+assert.equal(repRes.status, 200);
+const callRes = await callProm;
+assert.equal(callRes.status, 200);
+assert.deepEqual(Buffer.from(await callRes.arrayBuffer()), replyBuf);
+console.log('CF_DO_RELAY_OK');
+"""
+    cf_run = subprocess.run(["node", "--input-type=module", "-e", cf_test_script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+    assert "CF_DO_RELAY_OK" in cf_run.stdout
+
+    # 10c. target set-relay preserves cryptographic keys (Node + Swift)
+    sr_home = tmp / "set-relay-home"
+    sr_home.mkdir(parents=True, exist_ok=True)
+    (sr_home / "targets.json").write_text(json.dumps({
+        "targets": {
+            "win": {
+                "url": "http://192.168.1.10:47621",
+                "lan_urls": ["http://192.168.1.10:47621"],
+                "relay_url": "https://old.trycloudflare.com",
+                "device_id": "11111111111111111111111111111111",
+                "sign_pub": "SIGNPUB_KEEP",
+                "enc_pub": "ENCPUB_KEEP",
+                "slots": 2,
+                "tags": ["win32"],
+            }
+        }
+    }), encoding="utf-8")
+    sr_res = json.loads(run_cli(["target", "set-relay", "win", "https://new-node.trycloudflare.com/"], env={"ODDJOB_HOME": str(sr_home)}).stdout)
+    assert sr_res["status"] == "updated" and sr_res["relay_url"] == "https://new-node.trycloudflare.com"
+    t_after = json.loads((sr_home / "targets.json").read_text(encoding="utf-8"))["targets"]["win"]
+    assert t_after["relay_url"] == "https://new-node.trycloudflare.com"
+    assert t_after["sign_pub"] == "SIGNPUB_KEEP" and t_after["enc_pub"] == "ENCPUB_KEEP"
+
+    if len(sys.argv) > 1 and Path(sys.argv[1]).is_file():
+        swift_cli = sys.argv[1]
+        verify_tunnel_lifecycle(
+            [swift_cli, "relay-serve", "--bind", "127.0.0.1:0", "--tunnel", "cloudflared"],
+            tmp / "swift-tunnel-home",
+        )
+        sw_cf_dir = tmp / "cf-relay-swift"
+        sw_exp = json.loads(subprocess.run([swift_cli, "relay", "export-cloudflare", "--dir", str(sw_cf_dir)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True).stdout)
+        assert sw_exp["status"] == "exported" and (sw_cf_dir / "src" / "index.mjs").is_file()
+        subprocess.run(["node", "--check", str(sw_cf_dir / "src" / "index.mjs")], check=True)
+        sw_env = os.environ.copy()
+        sw_env["ODDJOB_HOME"] = str(sr_home)
+        sw_sr = json.loads(subprocess.run([swift_cli, "target", "set-relay", "win", "https://new-swift.trycloudflare.com"], env=sw_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True).stdout)
+        assert sw_sr["status"] == "updated" and sw_sr["relay_url"] == "https://new-swift.trycloudflare.com"
+        t_sw = json.loads((sr_home / "targets.json").read_text(encoding="utf-8"))["targets"]["win"]
+        assert t_sw["relay_url"] == "https://new-swift.trycloudflare.com" and t_sw["sign_pub"] == "SIGNPUB_KEEP"
+
+    print("  OK")
+
+
 def main():
     procs = []
     tmp = Path(tempfile.mkdtemp(prefix="oddjob-portable-checks-"))
@@ -965,8 +1155,9 @@ def main():
         test_7_service_install_and_win_helpers(tmp)
         test_8_audit_regressions(tmp, relay_url, fake_bin, repo_dir, procs)
         test_9_windows_real_machine_adaptations(tmp, repo_dir, procs)
+        test_10_agent_friendly_self_hosted_relay(tmp, procs)
         stop_proc(relay_proc)
-        print("\nALL 9 PORTABLE CROSS-PLATFORM CHECKS PASSED!")
+        print("\nALL 10 PORTABLE CROSS-PLATFORM CHECKS PASSED!")
     finally:
         for p in reversed(procs):
             stop_proc(p)

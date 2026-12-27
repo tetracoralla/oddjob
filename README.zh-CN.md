@@ -42,7 +42,7 @@
 
 ### 方式一：直接下载预编译 Release（无需 Xcode / Swift 环境）
 
-前往 [GitHub Releases](https://github.com/tetracoralla/oddjob/releases/latest) 下载 `Oddjob-v0.8.1-macos-arm64.zip`，解压 `Oddjob.app` 放入 `~/Applications/Oddjob.app` 并建立命令行软链：
+前往 [GitHub Releases](https://github.com/tetracoralla/oddjob/releases/latest) 下载 `Oddjob-v0.8.2-macos-arm64.zip`，解压 `Oddjob.app` 放入 `~/Applications/Oddjob.app` 并建立命令行软链：
 
 ```sh
 mkdir -p ~/.local/bin
@@ -137,12 +137,20 @@ Oddjob 支持局域网直连或跨公网 NAT 异地派单，全程**零第三方
 
 - **零账号配对（`oj1:`）与 `OJE1` 端到端加密**：每台设备本地生成 Ed25519 + X25519 设备身份（`identity.json`），通过一次性 `oj1:` 配对码完成抗中间人公私钥认主；所有 RPC、Git bundle、日志与产物均走 `OJE1` 二进制加密信封。
 - **同网直连 → 盲中继双路自动切换**：客户端优先直连私网地址（对私网 IP 与 `.local` 自动绕过系统代理），离线或跨网时自动回退至自建盲中继（`oddjob relay-serve --bind HOST:PORT`）。中继仅转发密文与自证明 Ed25519 轮询签名，不存明文或账号。
-- **跨平台运行时（`portable/oddjob.mjs`）**：Windows、Linux（及无头 macOS）可直接使用零依赖 Node 22+ 脚本（`node portable/oddjob.mjs ...` 或通过 npm 安装 `oddjob-portable`），与 macOS Swift 版共用同一线级协议。状态目录在 POSIX 默认为 `~/.local/state/oddjob`，Windows 默认为 `%LOCALAPPDATA%\Oddjob`（均支持 `ODDJOB_HOME` 覆盖）。
+- **跨平台运行时（`portable/oddjob.mjs`）**：Windows、Linux（及无头 macOS）可直接从本开源仓库一行安装（`npm install -g github:tetracoralla/oddjob`，仅需 Node 22+，零第三方依赖），或直接运行 `node portable/oddjob.mjs ...`，与 macOS Swift 版共用同一线级协议。状态目录在 POSIX 默认为 `~/.local/state/oddjob`，Windows 默认为 `%LOCALAPPDATA%\Oddjob`（均支持 `ODDJOB_HOME` 覆盖）。
+- **Agent 友好、零域名一键自建盲中继**（无需依赖第三方中心云服务）：
+  - **免域名免账号即时 HTTPS 隧道**：在任意常开电脑上执行 `oddjob relay install --tunnel cloudflared`（需安装 `cloudflared`），自动托管 `relay-serve` 与 Quick Tunnel 并直接返回 `public_url`（配套 `oddjob relay status` / `oddjob relay uninstall`）。
+  - **免费 24/7 永不变动 `*.workers.dev` 边缘中继（同样免域名）**：执行 `oddjob relay export-cloudflare --dir ./oddjob-relay && cd ./oddjob-relay && npx --yes wrangler deploy`，20 秒部署独属于自己的 Cloudflare Workers SQLite Durable Object 盲中继。
+  - **自有 VPS 一键常驻**：执行 `oddjob relay install --bind 0.0.0.0:47622` 即可注册对应系统的后台守护服务（`LaunchAgent` / `systemd --user` / Windows 计划任务）。
+  - 后续更换中继地址时，执行 `oddjob target set-relay <NAME> <URL|none>` 即可平滑切换，无需重新配对公钥。
 
 ```sh
-# 1. 在远端执行机（macOS Swift CLI，或 Windows/Linux 运行 node portable/oddjob.mjs）：
-oddjob worker install --bind private:47621 --relay https://relay.example.com --slots 2 --tags linux,gpu
-oddjob worker pair --relay https://relay.example.com --tags linux,gpu
+# 0. 可选（异地跨网穿透且无域名时，一行拉起本机盲中继与 HTTPS 隧道）：
+oddjob relay install --tunnel cloudflared      # 自动输出 {"public_url": "https://...trycloudflare.com", ...}
+
+# 1. 在远端执行机（macOS Swift CLI，或 Windows/Linux 运行 oddjob / node portable/oddjob.mjs）：
+oddjob worker install --bind private:47621 --relay https://... --slots 2 --tags linux,gpu
+oddjob worker pair --relay https://... --tags linux,gpu
 
 # 2. 在本地发起机（粘贴一次性 oj1:... 配对码）：
 oddjob target pair "oj1:..." --name gpu-box   # 也可简写为 oddjob pair "oj1:..." --name gpu-box
@@ -153,7 +161,7 @@ oddjob launch --job-id "$JOB_ID" --repo "$REPO" --new-worktree --prompt-file "$P
   --target gpu-box --runner codex --verify "./scripts/check.sh" --return-to wait
 ```
 
-更多远端命令：`oddjob worker status`、`oddjob worker uninstall`、`oddjob target remove <NAME>`、`oddjob worker-serve [--bind private:47621|none] [--relay URL]`、`oddjob relay-serve [--bind HOST:PORT]`。
+更多远端命令：`oddjob worker status`、`oddjob worker uninstall`、`oddjob target set-relay <NAME> <URL|none>`、`oddjob target remove <NAME>`、`oddjob relay status`、`oddjob relay uninstall`、`oddjob relay export-cloudflare --dir DIR`、`oddjob worker-serve [--bind private:47621|none] [--relay URL]`、`oddjob relay-serve [--bind HOST:PORT] [--tunnel cloudflared]`。
 
 ---
 

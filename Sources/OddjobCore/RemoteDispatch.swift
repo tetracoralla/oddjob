@@ -1099,6 +1099,49 @@ package enum TargetsRegistry {
         return ["removed": true, "name": name]
     }
 
+    package static func setRelay(name: String, relayURL: String) throws -> [String: Any] {
+        var all = try loadAll()
+        guard let existing = all[name] else {
+            throw WatchError("在 \(targetsFileURL.path) 中找不到远端目标 \(name)")
+        }
+        let trimmed = relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedRelay: String? = (trimmed.isEmpty || trimmed.lowercased() == "none") ? nil : normalizeURL(trimmed)
+        if let r = normalizedRelay {
+            guard r.lowercased().hasPrefix("http://") || r.lowercased().hasPrefix("https://") else {
+                throw WatchError("无效的 relay 地址，需要 http:// 或 https://：\(r)")
+            }
+        }
+        let existingLan = existing.lan_urls ?? []
+        let primaryURL: String?
+        if let firstLan = existingLan.first, !firstLan.isEmpty {
+            primaryURL = firstLan
+        } else if let r = normalizedRelay {
+            primaryURL = r
+        } else {
+            primaryURL = existing.url
+        }
+        let updated = TargetEntry(
+            url: primaryURL,
+            fallback_url: existing.fallback_url,
+            token_file: existing.token_file,
+            slots: existing.slots,
+            tags: existing.tags,
+            lan_urls: existing.lan_urls,
+            relay_url: normalizedRelay,
+            device_id: existing.device_id,
+            sign_pub: existing.sign_pub,
+            enc_pub: existing.enc_pub
+        )
+        all[name] = updated
+        try saveAll(all)
+        return [
+            "status": "updated",
+            "name": name,
+            "relay_url": normalizedRelay ?? "",
+            "lan_urls": existingLan,
+        ]
+    }
+
     static func normalizeURL(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.lowercased().hasPrefix("tcp://") {
@@ -3709,18 +3752,217 @@ package enum RemoteDispatch {
 
     // MARK: Built-in Blind Relay Server (`oddjob relay-serve`)
 
-    package static func serveRelay(bindSpec: String) throws {
+    private static var relayStateFileURL: URL {
+        AgentJob.root.appendingPathComponent("relay-state.json")
+    }
+
+    private static func writeRelayState(pid: Int32, bindSpec: String, port: Int, tunnel: String?, publicURL: String?) {
+        let obj: [String: Any] = [
+            "pid": Int(pid),
+            "bind": bindSpec,
+            "port": port,
+            "tunnel": tunnel ?? "",
+            "public_url": publicURL ?? "",
+            "updated_at": Int(Date().timeIntervalSince1970),
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes]) {
+            try? OddjobCrypto.writeFileAtomic0600(data, to: relayStateFileURL)
+        }
+    }
+
+    private static func readRelayState() -> [String: Any]? {
+        guard let data = try? Data(contentsOf: relayStateFileURL),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return obj
+    }
+
+    private static func resolveCloudflaredPath() -> String? {
+        let fm = FileManager.default
+        if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
+            for dir in pathEnv.split(separator: ":") {
+                let candidate = URL(fileURLWithPath: String(dir)).appendingPathComponent("cloudflared").path
+                if fm.isExecutableFile(atPath: candidate) {
+                    return candidate
+                }
+            }
+        }
+        for fixed in ["/opt/homebrew/bin/cloudflared", "/usr/local/bin/cloudflared", "/usr/bin/cloudflared"] {
+            if fm.isExecutableFile(atPath: fixed) {
+                return fixed
+            }
+        }
+        return nil
+    }
+
+    private final class RelayTunnelSupervisor: @unchecked Sendable {
+        private let lock = NSLock()
+        private let binaryPath: String
+        private let localPort: Int
+        private let bindSpec: String
+        private var stopped = false
+        private var currentProcess: Process?
+
+        init(binaryPath: String, localPort: Int, bindSpec: String) {
+            self.binaryPath = binaryPath
+            self.localPort = localPort
+            self.bindSpec = bindSpec
+        }
+
+        func start() {
+            DispatchQueue.global(qos: .utility).async { [self] in
+                let urlRegex = try? NSRegularExpression(pattern: #"https://[a-zA-Z0-9-]+\.trycloudflare\.com"#)
+                while true {
+                    lock.lock()
+                    let isStopped = stopped
+                    lock.unlock()
+                    if isStopped { return }
+
+                    let proc = Process()
+                    proc.executableURL = URL(fileURLWithPath: binaryPath)
+                    proc.arguments = [
+                        "tunnel",
+                        "--no-autoupdate",
+                        "--protocol", "http2",
+                        "--url", "http://127.0.0.1:\(localPort)",
+                    ]
+                    let pipe = Pipe()
+                    proc.standardOutput = pipe
+                    proc.standardError = pipe
+
+                    lock.lock()
+                    if stopped {
+                        lock.unlock()
+                        return
+                    }
+                    currentProcess = proc
+                    lock.unlock()
+
+                    do {
+                        try proc.run()
+                    } catch {
+                        Thread.sleep(forTimeInterval: 2.0)
+                        continue
+                    }
+
+                    let handle = pipe.fileHandleForReading
+                    var buffer = ""
+                    var announcedURL = ""
+                    while true {
+                        let chunk = handle.availableData
+                        if chunk.isEmpty { break }
+                        if let text = String(data: chunk, encoding: .utf8) {
+                            buffer += text
+                            if buffer.count > 16384 {
+                                buffer = String(buffer.suffix(8192))
+                            }
+                            if let urlRegex,
+                               let m = urlRegex.firstMatch(in: buffer, range: NSRange(buffer.startIndex..., in: buffer)),
+                               let r = Range(m.range, in: buffer) {
+                                let found = String(buffer[r])
+                                if found != announcedURL {
+                                    announcedURL = found
+                                    writeRelayState(
+                                        pid: getpid(),
+                                        bindSpec: bindSpec,
+                                        port: localPort,
+                                        tunnel: "cloudflared",
+                                        publicURL: found
+                                    )
+                                    let ev: [String: Any] = ["status": "tunnel_ready", "public_url": found]
+                                    if let d = try? JSONSerialization.data(withJSONObject: ev, options: [.sortedKeys, .withoutEscapingSlashes]) {
+                                        FileHandle.standardOutput.write(d + Data("\n".utf8))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    proc.waitUntilExit()
+
+                    lock.lock()
+                    if currentProcess === proc { currentProcess = nil }
+                    let done = stopped
+                    lock.unlock()
+                    if done { return }
+                    Thread.sleep(forTimeInterval: 2.0)
+                }
+            }
+        }
+
+        func stop() {
+            lock.lock()
+            stopped = true
+            let proc = currentProcess
+            currentProcess = nil
+            lock.unlock()
+            if let proc, proc.isRunning {
+                proc.terminate()
+                let deadline = Date().addingTimeInterval(2.0)
+                while proc.isRunning && Date() < deadline {
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+                if proc.isRunning {
+                    kill(proc.processIdentifier, SIGKILL)
+                }
+            }
+        }
+    }
+
+    package static func serveRelay(bindSpec: String, tunnel: String? = nil) throws {
+        let normalizedTunnel = tunnel?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let effectiveTunnel: String? = (normalizedTunnel?.isEmpty == false && normalizedTunnel != "none") ? normalizedTunnel : nil
+        var cloudflaredPath: String? = nil
+        if let effectiveTunnel {
+            guard effectiveTunnel == "cloudflared" else {
+                throw WatchError("不支持的 --tunnel 类型：\(effectiveTunnel)（当前仅支持 cloudflared）")
+            }
+            guard let found = resolveCloudflaredPath() else {
+                throw WatchError("未找到 cloudflared，请先执行 brew install cloudflared 后重试")
+            }
+            cloudflaredPath = found
+        }
+
         let parsed = try PrivateNetworkGuard.parsePublicBind(bindSpec)
         let (serverFd, actualPort) = try bindIPv4Listener(host: parsed.host, port: parsed.port)
         let state = BlindRelayState()
 
-        let readyInfo: [String: Any] = [
+        writeRelayState(pid: getpid(), bindSpec: bindSpec, port: Int(actualPort), tunnel: effectiveTunnel, publicURL: nil)
+
+        let supervisor: RelayTunnelSupervisor?
+        if let cloudflaredPath {
+            let sup = RelayTunnelSupervisor(binaryPath: cloudflaredPath, localPort: Int(actualPort), bindSpec: bindSpec)
+            sup.start()
+            supervisor = sup
+        } else {
+            supervisor = nil
+        }
+
+        let cleanupAndExit: @Sendable () -> Void = {
+            supervisor?.stop()
+            try? FileManager.default.removeItem(at: relayStateFileURL)
+            Darwin.close(serverFd)
+            Darwin._exit(0)
+        }
+
+        signal(SIGTERM, SIG_IGN)
+        signal(SIGINT, SIG_IGN)
+        let sigQueue = DispatchQueue(label: "dev.openadam.oddjob.relay.signals")
+        let termSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: sigQueue)
+        termSrc.setEventHandler(handler: cleanupAndExit)
+        termSrc.resume()
+        let intSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: sigQueue)
+        intSrc.setEventHandler(handler: cleanupAndExit)
+        intSrc.resume()
+
+        var readyInfo: [String: Any] = [
             "status": "listening",
             "bind": bindSpec,
             "port": Int(actualPort),
             "service": "oddjob-blind-relay",
             "protocol": 1,
         ]
+        if let effectiveTunnel { readyInfo["tunnel"] = effectiveTunnel }
         if let readyJSON = try? JSONSerialization.data(withJSONObject: readyInfo, options: [.sortedKeys, .withoutEscapingSlashes]) {
             FileHandle.standardOutput.write(readyJSON + Data("\n".utf8))
         }
@@ -3741,6 +3983,9 @@ package enum RemoteDispatch {
             queue.async {
                 handleRelayHTTPClient(fd: clientFd, state: state)
             }
+        }
+        withExtendedLifetime((termSrc, intSrc)) {
+            cleanupAndExit()
         }
     }
 
@@ -4387,6 +4632,534 @@ package enum RemoteDispatch {
             "label": workerLaunchAgentLabel,
             "plist": plistURL.path,
         ]
+    }
+
+    // MARK: macOS Blind Relay LaunchAgent & Cloudflare Export (`relay install|status|uninstall|export-cloudflare`)
+
+    private static let relayLaunchAgentLabel = "dev.openadam.oddjob.relay"
+
+    private static var relayPlistURL: URL {
+        AgentJob.home
+            .appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+            .appendingPathComponent("\(relayLaunchAgentLabel).plist")
+    }
+
+    package static func relayInstall(bindSpec: String?, tunnel: String?) throws -> [String: Any] {
+        guard let cliPath = Bundle.main.executableURL?.resolvingSymlinksInPath().path else {
+            throw WatchError("无法定位 oddjob 可执行文件")
+        }
+        let effectiveBind = bindSpec ?? "127.0.0.1:47622"
+        _ = try PrivateNetworkGuard.parsePublicBind(effectiveBind)
+        let normalizedTunnel = tunnel?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let effectiveTunnel: String? = (normalizedTunnel?.isEmpty == false && normalizedTunnel != "none") ? normalizedTunnel : nil
+        if let effectiveTunnel {
+            guard effectiveTunnel == "cloudflared" else {
+                throw WatchError("不支持的 --tunnel 类型：\(effectiveTunnel)（当前仅支持 cloudflared）")
+            }
+            guard resolveCloudflaredPath() != nil else {
+                throw WatchError("未找到 cloudflared，请先执行 brew install cloudflared 后重试")
+            }
+        }
+
+        var programArgs = ["/usr/bin/caffeinate", "-i", cliPath, "relay-serve", "--bind", effectiveBind]
+        if let effectiveTunnel {
+            programArgs += ["--tunnel", effectiveTunnel]
+        }
+
+        let fm = FileManager.default
+        try fm.createDirectory(at: AgentJob.root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try? fm.removeItem(at: relayStateFileURL)
+        let plistURL = relayPlistURL
+        try fm.createDirectory(at: plistURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        let homePath = AgentJob.home.path
+        var envVars: [String: String] = [
+            "HOME": homePath,
+            "PATH": "/opt/homebrew/bin:\(homePath)/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        ]
+        if let customHome = ProcessInfo.processInfo.environment["ODDJOB_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !customHome.isEmpty {
+            envVars["ODDJOB_HOME"] = AgentJob.root.path
+        }
+        let plistDict: [String: Any] = [
+            "Label": relayLaunchAgentLabel,
+            "ProgramArguments": programArgs,
+            "RunAtLoad": true,
+            "KeepAlive": true,
+            "StandardOutPath": AgentJob.root.appendingPathComponent("relay-daemon.stdout.log").path,
+            "StandardErrorPath": AgentJob.root.appendingPathComponent("relay-daemon.stderr.log").path,
+            "EnvironmentVariables": envVars,
+        ]
+        let plistData = try PropertyListSerialization.data(fromPropertyList: plistDict, format: .xml, options: 0)
+        try plistData.write(to: plistURL, options: .atomic)
+
+        let uid = getuid()
+        _ = OddjobCollector.runCommand(executable: "/bin/launchctl", args: ["bootout", "gui/\(uid)", plistURL.path], cwd: nil, timeout: 10)
+        let bootRes = OddjobCollector.runCommand(executable: "/bin/launchctl", args: ["bootstrap", "gui/\(uid)", plistURL.path], cwd: nil, timeout: 10)
+        let loaded = (bootRes.exitCode == 0)
+
+        var publicURL = ""
+        var healthOK = false
+        if loaded, let effectiveTunnel, effectiveTunnel == "cloudflared" {
+            let deadline = Date().addingTimeInterval(30.0)
+            while Date() < deadline {
+                if let st = readRelayState(),
+                   let candidate = st["public_url"] as? String,
+                   candidate.hasPrefix("https://") {
+                    publicURL = candidate
+                    if let resp = try? httpRequest(baseURL: candidate, path: "/v1/relay/health", method: "GET", timeoutSec: 4.0),
+                       resp.status == 200 {
+                        healthOK = true
+                        break
+                    }
+                }
+                Thread.sleep(forTimeInterval: 1.0)
+            }
+        }
+
+        var out: [String: Any] = [
+            "status": "installed",
+            "label": relayLaunchAgentLabel,
+            "plist": plistURL.path,
+            "loaded": loaded,
+            "running": loaded,
+            "bind": effectiveBind,
+            "tunnel": effectiveTunnel ?? "",
+            "public_url": publicURL,
+        ]
+        if effectiveTunnel != nil {
+            out["health_ok"] = healthOK
+        }
+        return out
+    }
+
+    package static func relayStatus() throws -> [String: Any] {
+        let plistURL = relayPlistURL
+        let installed = FileManager.default.fileExists(atPath: plistURL.path)
+        let uid = getuid()
+        let printRes = OddjobCollector.runCommand(
+            executable: "/bin/launchctl",
+            args: ["print", "gui/\(uid)/\(relayLaunchAgentLabel)"],
+            cwd: nil,
+            timeout: 5
+        )
+        let running = printRes.exitCode == 0 && printRes.stdout.contains("state = running")
+        var pid: Int? = nil
+        if let regex = try? NSRegularExpression(pattern: #"\bpid\s*=\s*(\d+)"#),
+           let m = regex.firstMatch(in: printRes.stdout, range: NSRange(printRes.stdout.startIndex..., in: printRes.stdout)),
+           let r = Range(m.range(at: 1), in: printRes.stdout) {
+            pid = Int(printRes.stdout[r])
+        }
+        let state = running ? readRelayState() : nil
+        var out: [String: Any] = [
+            "label": relayLaunchAgentLabel,
+            "plist": plistURL.path,
+            "installed": installed,
+            "running": running,
+            "bind": (state?["bind"] as? String) ?? "",
+            "tunnel": (state?["tunnel"] as? String) ?? "",
+            "public_url": (state?["public_url"] as? String) ?? "",
+        ]
+        if let pid { out["pid"] = pid }
+        return out
+    }
+
+    package static func relayUninstall() throws -> [String: Any] {
+        let plistURL = relayPlistURL
+        let uid = getuid()
+        _ = OddjobCollector.runCommand(executable: "/bin/launchctl", args: ["bootout", "gui/\(uid)", plistURL.path], cwd: nil, timeout: 10)
+        if FileManager.default.fileExists(atPath: plistURL.path) {
+            try FileManager.default.removeItem(at: plistURL)
+        }
+        try? FileManager.default.removeItem(at: relayStateFileURL)
+        return [
+            "status": "uninstalled",
+            "label": relayLaunchAgentLabel,
+            "plist": plistURL.path,
+        ]
+    }
+
+    package static func relayExportCloudflare(dirPath: String, workerName: String?) throws -> [String: Any] {
+        let rawName = (workerName ?? "oddjob-relay").trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeName = rawName.isEmpty ? "oddjob-relay" : rawName
+        let dirURL = URL(fileURLWithPath: (dirPath as NSString).expandingTildeInPath, isDirectory: true)
+        let srcURL = dirURL.appendingPathComponent("src", isDirectory: true)
+        try FileManager.default.createDirectory(at: srcURL, withIntermediateDirectories: true)
+
+        let pkgJSON = """
+        {
+          "name": "\(safeName)",
+          "version": "1.0.0",
+          "private": true,
+          "type": "module",
+          "scripts": {
+            "deploy": "wrangler deploy"
+          }
+        }
+        """
+
+        let wranglerTOML = """
+        name = "\(safeName)"
+        main = "src/index.mjs"
+        compatibility_date = "2026-01-01"
+
+        [[durable_objects.bindings]]
+        name = "RELAY"
+        class_name = "OddjobRelayDO"
+
+        [[migrations]]
+        tag = "v1"
+        new_sqlite_classes = ["OddjobRelayDO"]
+        """
+
+        let workerJS = cloudflareRelayWorkerSource()
+
+        try (pkgJSON + "\n").write(to: dirURL.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+        try (wranglerTOML + "\n").write(to: dirURL.appendingPathComponent("wrangler.toml"), atomically: true, encoding: .utf8)
+        try workerJS.write(to: srcURL.appendingPathComponent("index.mjs"), atomically: true, encoding: .utf8)
+
+        return [
+            "status": "exported",
+            "dir": dirURL.path,
+            "worker_name": safeName,
+            "files": ["package.json", "wrangler.toml", "src/index.mjs"],
+            "deploy_hint": "cd \"\(dirURL.path)\" && npx --yes wrangler deploy",
+        ]
+    }
+
+    private static func cloudflareRelayWorkerSource() -> String {
+        return #"""
+        // Oddjob Blind E2EE Relay (Cloudflare Workers Free Tier + SQLite Durable Object)
+        // Sees only OJE1 authenticated ciphertext and Ed25519 self-certifying poll headers.
+        const MAX_BODY_BYTES = 32 * 1024 * 1024;
+        const MAX_PAIR_BYTES = 16 * 1024;
+        const MAX_PAIR_SLOTS = 1024;
+        const OJE1_MIN_LEN = 4 + 16 + 16 + 32 + 12 + 16;
+
+        function jsonResp(status, obj) {
+          return new Response(JSON.stringify(obj), {
+            status,
+            headers: { 'content-type': 'application/json; charset=utf-8' },
+          });
+        }
+
+        function validHex(s, len) {
+          return typeof s === 'string' && s.length === len && /^[0-9a-f]+$/.test(s);
+        }
+
+        function toHex(bytes) {
+          let out = '';
+          for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, '0');
+          return out;
+        }
+
+        function fromB64Url(str) {
+          const pad = (4 - (str.length % 4)) % 4;
+          const b64 = str.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat(pad);
+          const bin = atob(b64);
+          const out = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+          return out;
+        }
+
+        async function verifyPollAuth(device, headerVal) {
+          if (!validHex(device, 32) || typeof headerVal !== 'string') return false;
+          const parts = headerVal.trim().split('.');
+          if (parts.length !== 3) return false;
+          const [signPubStr, tsStr, sigStr] = parts;
+          if (!/^\d+$/.test(tsStr)) return false;
+          const ts = Number(tsStr);
+          const nowSec = Math.floor(Date.now() / 1000);
+          if (!Number.isFinite(ts) || Math.abs(nowSec - ts) > 300) return false;
+          let pubBytes, sigBytes;
+          try {
+            pubBytes = fromB64Url(signPubStr);
+            sigBytes = fromB64Url(sigStr);
+          } catch {
+            return false;
+          }
+          if (pubBytes.length !== 32 || sigBytes.length !== 64) return false;
+          const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', pubBytes));
+          if (toHex(hash.subarray(0, 16)) !== device) return false;
+          try {
+            const key = await crypto.subtle.importKey('raw', pubBytes, { name: 'Ed25519' }, false, ['verify']);
+            const msg = new TextEncoder().encode(`oddjob-relay-poll-v1:${device}:${tsStr}`);
+            return await crypto.subtle.verify({ name: 'Ed25519' }, key, sigBytes, msg);
+          } catch {
+            return false;
+          }
+        }
+
+        export class OddjobRelayDO {
+          constructor(state, env) {
+            this.state = state;
+            this.env = env;
+            this.pairSlots = new Map();
+            this.deviceQueues = new Map();
+            this.pollWaiters = new Map();
+            this.results = new Map();
+          }
+
+          sweep() {
+            const now = Date.now();
+            for (const [id, slot] of this.pairSlots) {
+              if (slot.expiresAt <= now) {
+                for (const w of slot.waiters) w(null);
+                slot.waiters.clear();
+                this.pairSlots.delete(id);
+              }
+            }
+            for (const [dev, q] of this.deviceQueues) {
+              const fresh = q.filter((x) => x.expiresAt > now);
+              if (fresh.length === 0) this.deviceQueues.delete(dev);
+              else this.deviceQueues.set(dev, fresh);
+            }
+            for (const [reqId, entry] of this.results) {
+              if (entry.expiresAt <= now) {
+                for (const w of entry.waiters) w(null);
+                entry.waiters.clear();
+                this.results.delete(reqId);
+              }
+            }
+          }
+
+          async fetch(request) {
+            const url = new URL(request.url);
+            const method = request.method.toUpperCase();
+            const pathname = url.pathname;
+            this.sweep();
+
+            if (method === 'GET' && (pathname === '/v1/relay/health' || pathname === '/health')) {
+              return jsonResp(200, { ok: true, protocol: 1, service: 'oddjob-blind-relay' });
+            }
+
+            const pairMatch = pathname.match(/^\/v1\/pair\/slots\/([0-9a-f]{24})\/(offer|accept)$/);
+            if (pairMatch) {
+              const slotId = pairMatch[1];
+              const kind = pairMatch[2];
+              const now = Date.now();
+              if (kind === 'offer' && method === 'POST') {
+                const buf = new Uint8Array(await request.arrayBuffer());
+                if (buf.byteLength > MAX_PAIR_BYTES) return jsonResp(413, { ok: false, error: 'payload too large' });
+                let payload;
+                try { payload = JSON.parse(new TextDecoder().decode(buf)); } catch { return jsonResp(400, { ok: false, error: 'invalid JSON' }); }
+                if (!payload || typeof payload.sealed_offer !== 'string' || !payload.sealed_offer) {
+                  return jsonResp(400, { ok: false, error: 'missing sealed_offer' });
+                }
+                if (!this.pairSlots.has(slotId) && this.pairSlots.size >= MAX_PAIR_SLOTS) {
+                  return jsonResp(429, { ok: false, error: 'pairing slot capacity reached' });
+                }
+                const ttlSec = Math.max(10, Math.min(900, Number(payload.ttl_sec) || 300));
+                this.pairSlots.set(slotId, { sealed_offer: payload.sealed_offer, sealed_accept: null, expiresAt: now + ttlSec * 1000, waiters: new Set() });
+                return jsonResp(200, { ok: true, slot_id: slotId, expires_in: ttlSec });
+              }
+              if (kind === 'offer' && method === 'GET') {
+                const slot = this.pairSlots.get(slotId);
+                if (!slot || slot.expiresAt <= now) return jsonResp(404, { ok: false, error: 'slot not found' });
+                return jsonResp(200, { ok: true, slot_id: slotId, sealed_offer: slot.sealed_offer });
+              }
+              if (kind === 'accept' && method === 'POST') {
+                const buf = new Uint8Array(await request.arrayBuffer());
+                if (buf.byteLength > MAX_PAIR_BYTES) return jsonResp(413, { ok: false, error: 'payload too large' });
+                let payload;
+                try { payload = JSON.parse(new TextDecoder().decode(buf)); } catch { return jsonResp(400, { ok: false, error: 'invalid JSON' }); }
+                if (!payload || typeof payload.sealed_accept !== 'string' || !payload.sealed_accept) {
+                  return jsonResp(400, { ok: false, error: 'missing sealed_accept' });
+                }
+                const slot = this.pairSlots.get(slotId);
+                if (!slot || slot.expiresAt <= now) return jsonResp(404, { ok: false, error: 'slot not found' });
+                if (slot.sealed_accept) return jsonResp(409, { ok: false, error: 'slot already accepted' });
+                slot.sealed_accept = payload.sealed_accept;
+                for (const w of slot.waiters) w(slot.sealed_accept);
+                slot.waiters.clear();
+                return jsonResp(200, { ok: true, slot_id: slotId });
+              }
+              if (kind === 'accept' && method === 'GET') {
+                const slot = this.pairSlots.get(slotId);
+                if (!slot || slot.expiresAt <= now) return jsonResp(404, { ok: false, error: 'slot not found' });
+                if (slot.sealed_accept) return jsonResp(200, { ok: true, slot_id: slotId, sealed_accept: slot.sealed_accept });
+                const waitSec = Math.max(0, Math.min(25, Number(url.searchParams.get('wait')) || 0));
+                if (waitSec <= 0) return jsonResp(202, { ok: true, pending: true });
+                const accepted = await new Promise((resolve) => {
+                  const finish = (val) => { clearTimeout(t); slot.waiters.delete(finish); resolve(val); };
+                  const t = setTimeout(() => finish(null), waitSec * 1000);
+                  slot.waiters.add(finish);
+                });
+                if (accepted) return jsonResp(200, { ok: true, slot_id: slotId, sealed_accept: accepted });
+                return jsonResp(202, { ok: true, pending: true });
+              }
+            }
+
+            if (method === 'POST' && pathname === '/v1/relay/call') {
+              const to = url.searchParams.get('to') || '';
+              const reqId = url.searchParams.get('req') || '';
+              const waitSec = Math.max(0, Math.min(25, Number(url.searchParams.get('wait')) || 0));
+              if (!validHex(to, 32) || !validHex(reqId, 32)) return jsonResp(400, { ok: false, error: 'invalid to or req' });
+              const body = new Uint8Array(await request.arrayBuffer());
+              if (body.byteLength > MAX_BODY_BYTES) return jsonResp(413, { ok: false, error: 'payload too large' });
+              if (
+                body.byteLength < OJE1_MIN_LEN ||
+                body[0] !== 0x4f || body[1] !== 0x4a || body[2] !== 0x45 || body[3] !== 0x31 ||
+                toHex(body.subarray(20, 36)) !== to
+              ) {
+                return jsonResp(400, { ok: false, error: 'invalid OJE1 envelope' });
+              }
+              const now = Date.now();
+              const entry = { reply: null, expiresAt: now + 120_000, waiters: new Set() };
+              this.results.set(reqId, entry);
+              const pollers = this.pollWaiters.get(to);
+              let delivered = false;
+              if (pollers && pollers.length > 0) {
+                while (pollers.length > 0) {
+                  const p = pollers.shift();
+                  if (p.deliver({ reqId, payload: body })) { delivered = true; break; }
+                }
+                if (pollers.length === 0) this.pollWaiters.delete(to);
+              }
+              if (!delivered) {
+                const q = this.deviceQueues.get(to) || [];
+                q.push({ reqId, payload: body, expiresAt: now + 120_000 });
+                this.deviceQueues.set(to, q);
+              }
+              if (entry.reply) {
+                const r = entry.reply;
+                this.results.delete(reqId);
+                return new Response(r, { status: 200, headers: { 'content-type': 'application/x-oddjob-e2ee' } });
+              }
+              if (waitSec <= 0) return jsonResp(202, { ok: true, pending: true, req: reqId });
+              const replyBuf = await new Promise((resolve) => {
+                const finish = (val) => { clearTimeout(t); entry.waiters.delete(finish); resolve(val); };
+                const t = setTimeout(() => finish(null), waitSec * 1000);
+                entry.waiters.add(finish);
+              });
+              if (replyBuf) {
+                this.results.delete(reqId);
+                return new Response(replyBuf, { status: 200, headers: { 'content-type': 'application/x-oddjob-e2ee' } });
+              }
+              return jsonResp(202, { ok: true, pending: true, req: reqId });
+            }
+
+            if (method === 'GET' && pathname === '/v1/relay/result') {
+              const reqId = url.searchParams.get('req') || '';
+              const waitSec = Math.max(0, Math.min(25, Number(url.searchParams.get('wait')) || 0));
+              if (!validHex(reqId, 32)) return jsonResp(400, { ok: false, error: 'invalid req' });
+              const entry = this.results.get(reqId);
+              if (!entry || entry.expiresAt <= Date.now()) {
+                this.results.delete(reqId);
+                return jsonResp(404, { ok: false, error: 'request not found' });
+              }
+              if (entry.reply) {
+                const r = entry.reply;
+                this.results.delete(reqId);
+                return new Response(r, { status: 200, headers: { 'content-type': 'application/x-oddjob-e2ee' } });
+              }
+              if (waitSec <= 0) return jsonResp(202, { ok: true, pending: true });
+              const replyBuf = await new Promise((resolve) => {
+                const finish = (val) => { clearTimeout(t); entry.waiters.delete(finish); resolve(val); };
+                const t = setTimeout(() => finish(null), waitSec * 1000);
+                entry.waiters.add(finish);
+              });
+              if (replyBuf) {
+                this.results.delete(reqId);
+                return new Response(replyBuf, { status: 200, headers: { 'content-type': 'application/x-oddjob-e2ee' } });
+              }
+              return jsonResp(202, { ok: true, pending: true });
+            }
+
+            if (method === 'GET' && pathname === '/v1/relay/poll') {
+              const device = url.searchParams.get('device') || '';
+              const waitSec = Math.max(0, Math.min(25, Number(url.searchParams.get('wait')) || 0));
+              const ok = await verifyPollAuth(device, request.headers.get('x-oddjob-poll-auth') || '');
+              if (!ok) return jsonResp(401, { ok: false, error: 'invalid poll auth' });
+              const q = this.deviceQueues.get(device);
+              const now = Date.now();
+              if (q && q.length > 0) {
+                while (q.length > 0) {
+                  const item = q.shift();
+                  if (item.expiresAt > now) {
+                    if (q.length === 0) this.deviceQueues.delete(device);
+                    return new Response(item.payload, {
+                      status: 200,
+                      headers: { 'content-type': 'application/x-oddjob-e2ee', 'x-oddjob-req-id': item.reqId },
+                    });
+                  }
+                }
+                this.deviceQueues.delete(device);
+              }
+              if (waitSec <= 0) return new Response(null, { status: 204 });
+              const item = await new Promise((resolve) => {
+                let done = false;
+                const waiter = {
+                  deliver(val) {
+                    if (done) return false;
+                    done = true;
+                    clearTimeout(t);
+                    remove();
+                    resolve(val);
+                    return true;
+                  },
+                };
+                const remove = () => {
+                  const list = this.pollWaiters.get(device);
+                  if (!list) return;
+                  const idx = list.indexOf(waiter);
+                  if (idx !== -1) list.splice(idx, 1);
+                  if (list.length === 0) this.pollWaiters.delete(device);
+                };
+                const t = setTimeout(() => {
+                  if (done) return;
+                  done = true;
+                  remove();
+                  resolve(null);
+                }, waitSec * 1000);
+                const list = this.pollWaiters.get(device) || [];
+                list.push(waiter);
+                this.pollWaiters.set(device, list);
+              });
+              if (item) {
+                return new Response(item.payload, {
+                  status: 200,
+                  headers: { 'content-type': 'application/x-oddjob-e2ee', 'x-oddjob-req-id': item.reqId },
+                });
+              }
+              return new Response(null, { status: 204 });
+            }
+
+            if (method === 'POST' && pathname === '/v1/relay/reply') {
+              const reqId = url.searchParams.get('req') || '';
+              if (!validHex(reqId, 32)) return jsonResp(400, { ok: false, error: 'invalid req' });
+              const body = new Uint8Array(await request.arrayBuffer());
+              if (body.byteLength > MAX_BODY_BYTES) return jsonResp(413, { ok: false, error: 'payload too large' });
+              if (body.byteLength < OJE1_MIN_LEN || body[0] !== 0x4f || body[1] !== 0x4a || body[2] !== 0x45 || body[3] !== 0x31) {
+                return jsonResp(400, { ok: false, error: 'invalid OJE1 reply' });
+              }
+              const now = Date.now();
+              let entry = this.results.get(reqId);
+              if (!entry) {
+                entry = { reply: body, expiresAt: now + 120_000, waiters: new Set() };
+                this.results.set(reqId, entry);
+              } else {
+                entry.reply = body;
+                entry.expiresAt = now + 120_000;
+                if (entry.waiters.size > 0) {
+                  const first = entry.waiters.values().next().value;
+                  first(body);
+                }
+              }
+              return jsonResp(200, { ok: true, req: reqId });
+            }
+
+            return jsonResp(404, { ok: false, error: 'not found' });
+          }
+        }
+
+        export default {
+          async fetch(request, env) {
+            const id = env.RELAY.idFromName('global');
+            return env.RELAY.get(id).fetch(request);
+          },
+        };
+        """# + "\n"
     }
 
     // MARK: SSH Stdio RPC (`oddjob remote-rpc <op>`)

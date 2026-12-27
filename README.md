@@ -42,7 +42,7 @@ Requires **macOS 14+ (Apple Silicon)**.
 
 ### Option 1: Prebuilt Release (No Xcode Needed)
 
-Download `Oddjob-v0.8.1-macos-arm64.zip` from [GitHub Releases](https://github.com/tetracoralla/oddjob/releases/latest), unzip `Oddjob.app` into `~/Applications/Oddjob.app`, and link the CLI:
+Download `Oddjob-v0.8.2-macos-arm64.zip` from [GitHub Releases](https://github.com/tetracoralla/oddjob/releases/latest), unzip `Oddjob.app` into `~/Applications/Oddjob.app`, and link the CLI:
 
 ```sh
 mkdir -p ~/.local/bin
@@ -135,12 +135,20 @@ Oddjob supports dispatching tasks across machines on the same LAN or behind sepa
 
 - **Zero-account pairing (`oj1:`) & `OJE1` E2EE**: Each device generates a local Ed25519 + X25519 identity (`identity.json`). Pairing uses an ephemeral `oj1:` code with HKDF-derived keys and Ed25519 acceptance signatures; all RPCs, Git bundles, logs, and artifacts travel inside authenticated `OJE1` binary envelopes.
 - **Dual-path LAN → Blind Relay failover**: Clients try private LAN endpoints first (bypassing system proxies on private IPs / `.local`) and automatically fail over to a self-hosted blind relay (`oddjob relay-serve --bind HOST:PORT`) when off-LAN. The relay sees only ciphertext and self-certifying Ed25519 poll headers.
-- **Cross-platform (`portable/oddjob.mjs`)**: Windows and Linux (and headless macOS) machines can run the zero-dependency Node 22+ runtime (`node portable/oddjob.mjs ...`, or `oddjob-portable` via npm) speaking the exact same wire protocol as the Swift binary. State defaults to `~/.local/state/oddjob` on POSIX and `%LOCALAPPDATA%\Oddjob` on Windows (`ODDJOB_HOME` overrides both).
+- **Cross-platform (`portable/oddjob.mjs`)**: Windows and Linux (and headless macOS) machines can install directly from this audited GitHub repository (`npm install -g github:tetracoralla/oddjob`, requiring Node 22+, zero third-party dependencies) or run `node portable/oddjob.mjs ...` directly, speaking the exact same wire protocol as the Swift binary. State defaults to `~/.local/state/oddjob` on POSIX and `%LOCALAPPDATA%\Oddjob` on Windows (`ODDJOB_HOME` overrides both).
+- **Agent-friendly zero-domain self-hosted blind relay** (no central cloud service needed):
+  - **Instant zero-domain HTTPS tunnel** (no domain, no VPS, no account): run `oddjob relay install --tunnel cloudflared` on any always-on machine (`cloudflared` required); it supervises `relay-serve` + a Quick Tunnel and returns a live `public_url` (`oddjob relay status` / `oddjob relay uninstall`).
+  - **Permanent free 24/7 `*.workers.dev` edge relay** (no domain, no VPS): run `oddjob relay export-cloudflare --dir ./oddjob-relay && cd ./oddjob-relay && npx --yes wrangler deploy` to deploy your own private SQLite Durable Object blind relay.
+  - **Any SSH VPS**: run `oddjob relay install --bind 0.0.0.0:47622` to install a persistent background service (`LaunchAgent` / `systemd --user` / Windows Scheduled Task).
+  - Rotate a paired target's relay URL without re-pairing keys via `oddjob target set-relay <NAME> <RELAY_URL|none>`.
 
 ```sh
-# 1. On the worker machine (macOS Swift CLI, or Windows/Linux via `node portable/oddjob.mjs`):
-oddjob worker install --bind private:47621 --relay https://relay.example.com --slots 2 --tags linux,gpu
-oddjob worker pair --relay https://relay.example.com --tags linux,gpu
+# 0. Optional (for cross-network dispatch behind separate NATs — no domain required):
+oddjob relay install --tunnel cloudflared      # prints {"public_url": "https://...trycloudflare.com", ...}
+
+# 1. On the worker machine (macOS Swift CLI, or Windows/Linux via `oddjob` / `node portable/oddjob.mjs`):
+oddjob worker install --bind private:47621 --relay https://... --slots 2 --tags linux,gpu
+oddjob worker pair --relay https://... --tags linux,gpu
 
 # 2. On the client machine (paste the oj1:... pair code once):
 oddjob target pair "oj1:..." --name gpu-box   # or shorthand: oddjob pair "oj1:..." --name gpu-box
@@ -151,7 +159,7 @@ oddjob launch --job-id "$JOB_ID" --repo "$REPO" --new-worktree --prompt-file "$P
   --target gpu-box --runner codex --verify "./scripts/check.sh" --return-to wait
 ```
 
-Additional remote commands: `oddjob worker status`, `oddjob worker uninstall`, `oddjob target remove <NAME>`, `oddjob worker-serve [--bind private:47621|none] [--relay URL]`, and `oddjob relay-serve [--bind HOST:PORT]`.
+Additional remote commands: `oddjob worker status`, `oddjob worker uninstall`, `oddjob target set-relay <NAME> <URL|none>`, `oddjob target remove <NAME>`, `oddjob relay status`, `oddjob relay uninstall`, `oddjob relay export-cloudflare --dir DIR`, `oddjob worker-serve [--bind private:47621|none] [--relay URL]`, and `oddjob relay-serve [--bind HOST:PORT] [--tunnel cloudflared]`.
 
 ---
 

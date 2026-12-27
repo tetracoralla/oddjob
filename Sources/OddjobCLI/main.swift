@@ -17,13 +17,18 @@ oddjob ack JOB_DIR|JOB_ID|--all
 oddjob targets
 oddjob pair <PAIR_CODE> --name <ALIAS> [--slots N] [--tags a,b]
 oddjob target pair <PAIR_CODE> --name <ALIAS> [--slots N] [--tags a,b]
+oddjob target set-relay <NAME> <RELAY_URL|none>
 oddjob target remove <NAME>
 oddjob worker pair [--relay URL] [--bind private:47621] [--lan-url URL] [--slots N] [--tags a,b] [--ttl 300]
 oddjob worker install [--bind private:47621] [--relay URL] [--slots N] [--tags a,b] [--root DIR]
 oddjob worker status
 oddjob worker uninstall
 oddjob worker-serve [--bind <private-ip:port|private:port|none>] [--relay URL] [--token-file FILE] [--root DIR] [--slots N]
-oddjob relay-serve [--bind HOST:PORT]
+oddjob relay install [--bind 127.0.0.1:47622] [--tunnel cloudflared]
+oddjob relay status
+oddjob relay uninstall
+oddjob relay export-cloudflare --dir DIR [--name oddjob-relay]
+oddjob relay-serve [--bind HOST:PORT] [--tunnel cloudflared]
 oddjob remote-rpc <op> [--root DIR]
 oddjob wait-idle [--fail-if-busy]
 oddjob retry JOB_DIR
@@ -122,20 +127,76 @@ private func workerServe(_ arguments: [String]) throws {
 
 private func relayServe(_ arguments: [String]) throws {
     var bindSpec = "127.0.0.1:47622"
+    var tunnel: String? = nil
     var it = arguments.makeIterator()
     while let token = it.next() {
         let pair = token.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
         guard let first = pair.first else { throw WatchError(help) }
         let key = String(first)
-        guard key == "--bind" else {
+        guard ["--bind", "--tunnel"].contains(key) else {
             throw WatchError("未知 relay-serve 参数：\(key)")
         }
         guard let value = pair.count == 2 ? String(pair[1]) : it.next(), !value.isEmpty else {
-            throw WatchError("参数缺少取值：--bind")
+            throw WatchError("参数缺少取值：\(key)")
         }
-        bindSpec = value
+        if key == "--bind" {
+            bindSpec = value
+        } else {
+            tunnel = value
+        }
     }
-    try RemoteDispatch.serveRelay(bindSpec: bindSpec)
+    try RemoteDispatch.serveRelay(bindSpec: bindSpec, tunnel: tunnel)
+}
+
+private func relayCommand(_ arguments: [String]) throws {
+    guard let sub = arguments.first else { throw WatchError(help) }
+    let rest = Array(arguments.dropFirst())
+    switch sub {
+    case "install":
+        var options: [String: String] = [:]
+        var it = rest.makeIterator()
+        while let token = it.next() {
+            let pair = token.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard let first = pair.first else { throw WatchError(help) }
+            let key = String(first)
+            guard ["--bind", "--tunnel"].contains(key) else {
+                throw WatchError("未知 relay install 参数：\(key)")
+            }
+            guard let value = pair.count == 2 ? String(pair[1]) : it.next(), !value.isEmpty else {
+                throw WatchError("参数缺少取值：\(key)")
+            }
+            options[key] = value
+        }
+        try writeJSON(try RemoteDispatch.relayInstall(
+            bindSpec: options["--bind"],
+            tunnel: options["--tunnel"]
+        ))
+    case "status" where rest.isEmpty:
+        try writeJSON(try RemoteDispatch.relayStatus())
+    case "uninstall" where rest.isEmpty:
+        try writeJSON(try RemoteDispatch.relayUninstall())
+    case "export-cloudflare":
+        var options: [String: String] = [:]
+        var it = rest.makeIterator()
+        while let token = it.next() {
+            let pair = token.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard let first = pair.first else { throw WatchError(help) }
+            let key = String(first)
+            guard ["--dir", "--name"].contains(key) else {
+                throw WatchError("未知 relay export-cloudflare 参数：\(key)")
+            }
+            guard let value = pair.count == 2 ? String(pair[1]) : it.next(), !value.isEmpty else {
+                throw WatchError("参数缺少取值：\(key)")
+            }
+            options[key] = value
+        }
+        guard let dir = options["--dir"], !dir.isEmpty else {
+            throw WatchError("relay export-cloudflare 需要指定 --dir <DIR>")
+        }
+        try writeJSON(try RemoteDispatch.relayExportCloudflare(dirPath: dir, workerName: options["--name"]))
+    default:
+        throw WatchError(help)
+    }
 }
 
 private func workerCommand(_ arguments: [String]) throws {
@@ -265,6 +326,8 @@ private func targetCommand(_ arguments: [String]) throws {
     switch sub {
     case "pair":
         try targetPairCommand(rest)
+    case "set-relay" where rest.count == 2:
+        try writeJSON(try TargetsRegistry.setRelay(name: rest[0], relayURL: rest[1]))
     case "remove" where rest.count == 1:
         try writeJSON(try TargetsRegistry.remove(name: rest[0]))
     default:
@@ -326,6 +389,8 @@ do {
         try workerCommand(Array(args.dropFirst()))
     case "worker-serve":
         try workerServe(Array(args.dropFirst()))
+    case "relay":
+        try relayCommand(Array(args.dropFirst()))
     case "relay-serve":
         try relayServe(Array(args.dropFirst()))
     case "remote-rpc" where args.count >= 2:
