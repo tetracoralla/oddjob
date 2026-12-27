@@ -42,7 +42,7 @@ Requires **macOS 14+ (Apple Silicon)**.
 
 ### Option 1: Prebuilt Release (No Xcode Needed)
 
-Download `Oddjob-v0.8.2-macos-arm64.zip` from [GitHub Releases](https://github.com/tetracoralla/oddjob/releases/latest), unzip `Oddjob.app` into `~/Applications/Oddjob.app`, and link the CLI:
+Download `Oddjob-v0.8.3-macos-arm64.zip` from [GitHub Releases](https://github.com/tetracoralla/oddjob/releases/latest), unzip `Oddjob.app` into `~/Applications/Oddjob.app`, and link the CLI:
 
 ```sh
 mkdir -p ~/.local/bin
@@ -97,7 +97,7 @@ State is stored under `~/.local/state/oddjob/` (override via `ODDJOB_HOME` or pe
 
 | `--runner` | Executor | `--model` | `--effort` | `--extra-dir` | Notes |
 | --- | --- | --- | --- | --- | --- |
-| `codex` | Codex | Optional | Supported | Supported | Unattended mode; inherits root `~/.codex/config.toml` defaults; `exec resume` repair |
+| `codex` | Codex | Optional | Supported | Supported | Unattended mode; inherits root `~/.codex/config.toml` defaults; supports `--speed fast|standard` (`service_tier="priority"|"default"`) and `6.3-astra` shorthand; `exec resume` repair |
 | `claude` | Claude Code | Optional | Supported | Supported | Unattended `-p` mode; inherits `~/.claude/settings.json` defaults; strips `CLAUDECODE` for nested launches; `--continue` repair |
 | `dsh` | DeepSeek Harness | Unsupported (profile) | Unsupported | Supported | `dsh --profile headless --permission-mode workspace-write --approval-policy never`; auto-grants `<repo>/.git` on linked worktrees |
 | `agy` | Antigravity CLI | **Required** | Supported | Supported | Unattended `-p` mode; `--continue` repair |
@@ -154,9 +154,11 @@ oddjob worker pair --relay https://... --tags linux,gpu
 oddjob target pair "oj1:..." --name gpu-box   # or shorthand: oddjob pair "oj1:..." --name gpu-box
 oddjob targets                                 # check online status, runners & active transport (lan/relay)
 
-# 3. Dispatch remotely (Git bundle syncs out, worker runs + verifies, commits fast-forward into local worktree):
-oddjob launch --job-id "$JOB_ID" --repo "$REPO" --new-worktree --prompt-file "$PROMPT" \
-  --target gpu-box --runner codex --verify "./scripts/check.sh" --return-to wait
+# 3. Dispatch remotely (Git bundle + optional --include-dirty syncs out; commits, uncommitted patches & 4 MiB chunked binary deliverables sync back):
+oddjob launch --job-id "$JOB_ID" --repo "$REPO" --new-worktree --include-dirty \
+  --collect "dist/**" --prompt-file "$PROMPT" \
+  --target gpu-box --runner codex --model 6.3-astra --speed fast \
+  --verify "./scripts/check.sh" --return-to wait
 ```
 
 Additional remote commands: `oddjob worker status`, `oddjob worker uninstall`, `oddjob target set-relay <NAME> <URL|none>`, `oddjob target remove <NAME>`, `oddjob relay status`, `oddjob relay uninstall`, `oddjob relay export-cloudflare --dir DIR`, `oddjob worker-serve [--bind private:47621|none] [--relay URL]`, and `oddjob relay-serve [--bind HOST:PORT] [--tunnel cloudflared]`.

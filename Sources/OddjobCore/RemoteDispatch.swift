@@ -1635,7 +1635,7 @@ package enum RemoteDispatch {
         "deliverables.json",
     ]
 
-    static let deliverableChunkBytes: Int = 8 * 1024 * 1024
+    static let deliverableChunkBytes: Int = 4 * 1024 * 1024
     static let maxDeliverablesTotalBytes: Int = 512 * 1024 * 1024
 
     static func isAllowedArtifactName(_ name: String) -> Bool {
@@ -2102,7 +2102,7 @@ package enum RemoteDispatch {
             method: "POST",
             body: envelope,
             contentType: OJE1.contentType,
-            timeoutSec: TimeInterval(initialWait + 15)
+            timeoutSec: max(TimeInterval(initialWait + 60), 90)
         )
         if callRes.status == 200 {
             return try unpackInnerResponse(
@@ -2123,7 +2123,7 @@ package enum RemoteDispatch {
                 baseURL: relayURL,
                 path: "/v1/relay/result?req=\(reqId)&wait=\(rem)",
                 method: "GET",
-                timeoutSec: TimeInterval(rem + 15)
+                timeoutSec: max(TimeInterval(rem + 60), 90)
             )
             if pollRes.status == 200 {
                 return try unpackInnerResponse(
@@ -2241,14 +2241,22 @@ package enum RemoteDispatch {
             lastError = r.err
             let l = tryLAN()
             if let ok = l.res { return ok }
-            if let e = l.err { lastError = e }
+            if let rErr = r.err, let lErr = l.err {
+                lastError = WatchError("\(rErr.localizedDescription)（LAN 回退亦失败：\(lErr.localizedDescription)）")
+            } else if let e = l.err {
+                lastError = e
+            }
         } else {
             let l = tryLAN()
             if let ok = l.res { return ok }
             lastError = l.err
             let r = tryRelay()
             if let ok = r.res { return ok }
-            if let e = r.err { lastError = e }
+            if let lErr = l.err, let rErr = r.err {
+                lastError = WatchError("\(rErr.localizedDescription)（LAN 亦失败：\(lErr.localizedDescription)）")
+            } else if let e = r.err {
+                lastError = e
+            }
         }
         throw lastError ?? WatchError("无法通过局域网或中继连接远端节点 \(target.name)")
     }
@@ -2564,24 +2572,40 @@ package enum RemoteDispatch {
         for art in artifacts {
             guard let name = art["name"] as? String, isAllowedArtifactName(name) else { continue }
             let expectedSha = art["sha256"] as? String
-            let dl = try requestWithFailover(
-                target: target,
-                path: "/v1/jobs/\(encodedJobId)/artifacts/\(percentEncodeSegment(name))",
-                sshOp: "fetch",
-                sshPayload: ["job_id": jobId, "name": name],
-                method: "GET",
-                timeoutSec: 180
-            )
-            guard dl.status == 200 else {
-                throw WatchError("下载远端产物 \(name) 失败（HTTP \(dl.status)）")
-            }
-            if let expectedSha, !expectedSha.isEmpty {
-                let actualSha = sha256Hex(dl.body)
-                guard actualSha == expectedSha else {
-                    throw WatchError("远端产物 \(name) SHA-256 校验失败")
+            var downloadedBody: Data? = nil
+            var lastDownloadErr: Error? = nil
+            for attempt in 1...2 {
+                do {
+                    let dl = try requestWithFailover(
+                        target: target,
+                        path: "/v1/jobs/\(encodedJobId)/artifacts/\(percentEncodeSegment(name))",
+                        sshOp: "fetch",
+                        sshPayload: ["job_id": jobId, "name": name],
+                        method: "GET",
+                        timeoutSec: 180
+                    )
+                    guard dl.status == 200 else {
+                        throw WatchError("下载远端产物 \(name) 失败（HTTP \(dl.status)）")
+                    }
+                    if let expectedSha, !expectedSha.isEmpty {
+                        let actualSha = sha256Hex(dl.body)
+                        guard actualSha == expectedSha else {
+                            throw WatchError("远端产物 \(name) SHA-256 校验失败")
+                        }
+                    }
+                    downloadedBody = dl.body
+                    break
+                } catch {
+                    lastDownloadErr = error
+                    if attempt == 1 {
+                        Thread.sleep(forTimeInterval: 1.0)
+                    }
                 }
             }
-            try dl.body.write(to: job.file(name), options: .atomic)
+            guard let bodyToWrite = downloadedBody else {
+                throw lastDownloadErr ?? WatchError("下载远端产物 \(name) 失败")
+            }
+            try bodyToWrite.write(to: job.file(name), options: .atomic)
         }
 
         let worktree = (meta["primary_git_worktree"] as? String) ?? (meta["worktree"] as? String) ?? ""
@@ -3275,7 +3299,7 @@ package enum RemoteDispatch {
                 }
             }
 
-            // Pack --collect matches and ODDJOB_OUT_DIR files into 8 MiB chunked deliverables
+            // Pack --collect matches and ODDJOB_OUT_DIR files into 4 MiB chunked deliverables
             let collectPatterns = (spec["collect"] as? [String]) ?? []
             var entries: [(scope: String, relPath: String, fileURL: URL)] = []
             let outFiles = RemoteDispatch.collectRegularFilesNoSymlink(rootDir: runDir.appendingPathComponent("out", isDirectory: true))
@@ -4040,7 +4064,7 @@ package enum RemoteDispatch {
                                 body: replyEnvelope,
                                 contentType: OJE1.contentType,
                                 extraHeaders: ["X-Oddjob-Poll-Auth": replyAuth],
-                                timeoutSec: 30
+                                timeoutSec: 180
                             )
                         } catch {
                             FileHandle.standardError.write(Data("oddjob worker relay error: \(error.localizedDescription)\n".utf8))
@@ -5375,7 +5399,7 @@ package enum RemoteDispatch {
                 return jsonResp(400, { ok: false, error: 'invalid OJE1 envelope' });
               }
               const now = Date.now();
-              const entry = { reply: null, expiresAt: now + 120_000, waiters: new Set() };
+              const entry = { reply: null, expiresAt: now + 240_000, waiters: new Set() };
               this.results.set(reqId, entry);
               const pollers = this.pollWaiters.get(to);
               let delivered = false;
@@ -5388,7 +5412,7 @@ package enum RemoteDispatch {
               }
               if (!delivered) {
                 const q = this.deviceQueues.get(to) || [];
-                q.push({ reqId, payload: body, expiresAt: now + 120_000 });
+                q.push({ reqId, payload: body, expiresAt: now + 240_000 });
                 this.deviceQueues.set(to, q);
               }
               if (entry.reply) {
@@ -5506,11 +5530,11 @@ package enum RemoteDispatch {
               const now = Date.now();
               let entry = this.results.get(reqId);
               if (!entry) {
-                entry = { reply: body, expiresAt: now + 120_000, waiters: new Set() };
+                entry = { reply: body, expiresAt: now + 240_000, waiters: new Set() };
                 this.results.set(reqId, entry);
               } else {
                 entry.reply = body;
-                entry.expiresAt = now + 120_000;
+                entry.expiresAt = now + 240_000;
                 if (entry.waiters.size > 0) {
                   const first = entry.waiters.values().next().value;
                   first(body);

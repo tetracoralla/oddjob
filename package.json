@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-oddjob",
-  "version": "0.8.2",
+  "version": "0.8.3",
   "description": "Oddjob cross-shell coding agent CLI supervisor (native macOS SwiftUI/CLI + zero-dependency Windows/Linux Node 22+ portable runtime with zero-account E2EE cross-network dispatch) for DeepSeek Harness (dsh)",
   "type": "module",
   "main": "lib/dsh-plugin.mjs",

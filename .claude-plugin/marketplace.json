@@ -11,7 +11,7 @@
       "name": "oddjob",
       "source": "./",
       "description": "Cross-shell coding agent CLI supervisor (native macOS + Windows/Linux portable Node 22+ runtime) with zero-polling flock barriers, 0-token verification auto-repair, and zero-account E2EE cross-network dispatch.",
-      "version": "0.8.2",
+      "version": "0.8.3",
       "author": {
         "name": "OpenAdam",
         "email": "oldcloudwong@gmail.com"

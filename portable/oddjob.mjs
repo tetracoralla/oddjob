@@ -43,7 +43,7 @@ const ALLOWED_ARTIFACTS = new Set([
   'deliverables.json',
 ]);
 
-const DELIVERABLE_CHUNK_BYTES = 8 * 1024 * 1024;
+const DELIVERABLE_CHUNK_BYTES = 4 * 1024 * 1024;
 const MAX_DELIVERABLES_TOTAL_BYTES = 512 * 1024 * 1024;
 
 function isAllowedArtifactName(name) {
@@ -2353,7 +2353,7 @@ export async function startBlindRelay({
         const now = Date.now();
         const resultEntry = {
           reply: null,
-          expiresAt: now + 120_000,
+          expiresAt: now + 240_000,
           waiters: new Set(),
         };
         results.set(reqId, resultEntry);
@@ -2373,7 +2373,7 @@ export async function startBlindRelay({
         }
         if (!deliveredToPoller) {
           const q = deviceQueues.get(to) || [];
-          q.push({ reqId, payload: body, expiresAt: now + 120_000 });
+          q.push({ reqId, payload: body, expiresAt: now + 240_000 });
           deviceQueues.set(to, q);
         }
 
@@ -2564,11 +2564,11 @@ export async function startBlindRelay({
         const now = Date.now();
         let entry = results.get(reqId);
         if (!entry) {
-          entry = { reply: body, expiresAt: now + 120_000, waiters: new Set() };
+          entry = { reply: body, expiresAt: now + 240_000, waiters: new Set() };
           results.set(reqId, entry);
         } else {
           entry.reply = body;
-          entry.expiresAt = now + 120_000;
+          entry.expiresAt = now + 240_000;
           if (entry.waiters.size > 0) {
             const firstWaiter = entry.waiters.values().next().value;
             firstWaiter(body);
@@ -2740,19 +2740,25 @@ async function runGitOrThrow(cwd, args, timeoutMs = 120000) {
   return res.stdout.trim();
 }
 
-function runGitSyncOrThrow(cwd, args, timeoutMs = 60000) {
+function runGitSync(cwd, args, { env = process.env, timeoutMs = 60000 } = {}) {
   const gitExe = findGitExecutable();
   const fullArgs = cwd ? ['-C', cwd, ...args] : args;
   const res = spawnSync(gitExe, fullArgs, {
+    env,
     encoding: 'utf8',
     timeout: timeoutMs,
     windowsHide: true,
   });
   if (res.error) throw res.error;
-  if (res.status !== 0) {
-    throw new Error(`git ${args[0] || ''} failed (${res.status}): ${(res.stderr || '').trim()}`);
+  return { exitCode: res.status ?? -1, stdout: res.stdout || '', stderr: res.stderr || '' };
+}
+
+function runGitSyncOrThrow(cwd, args, timeoutMs = 60000) {
+  const res = runGitSync(cwd, args, { timeoutMs });
+  if (res.exitCode !== 0) {
+    throw new Error(`git ${args[0] || ''} failed (${res.exitCode}): ${res.stderr.trim()}`);
   }
-  return (res.stdout || '').trim();
+  return res.stdout.trim();
 }
 
 // ============================================================================
@@ -3711,7 +3717,7 @@ export async function startWorkerServer({
                       method: 'POST',
                       headers: { 'Content-Type': 'application/x-oddjob-e2ee' },
                       body: replyPacket,
-                      timeoutMs: 30000,
+                      timeoutMs: 180000,
                       signal: stopController.signal,
                     });
                   } catch (err) {
@@ -4199,7 +4205,7 @@ async function e2eeCallOverRelay({
       method: 'POST',
       headers: { 'Content-Type': 'application/x-oddjob-e2ee' },
       body: packetBuf,
-      timeoutMs: (firstWait + 15) * 1000,
+      timeoutMs: Math.max((firstWait + 60) * 1000, 90000),
     }
   );
 
@@ -4207,7 +4213,7 @@ async function e2eeCallOverRelay({
     const remSec = Math.max(1, Math.min(25, Math.ceil((deadline - Date.now()) / 1000)));
     res = await httpRequest(`${relayUrl}/v1/relay/result?req=${reqId}&wait=${remSec}`, {
       method: 'GET',
-      timeoutMs: (remSec + 10) * 1000,
+      timeoutMs: Math.max((remSec + 60) * 1000, 90000),
     });
   }
 
@@ -4339,13 +4345,20 @@ async function targetRequest({
     }
 
     if (relayUrl) {
-      return await e2eeCallOverRelay({
-        relayUrl,
-        target,
-        packetBuf: makePacket(),
-        localIdentity,
-        timeoutSec,
-      });
+      try {
+        return await e2eeCallOverRelay({
+          relayUrl,
+          target,
+          packetBuf: makePacket(),
+          localIdentity,
+          timeoutSec,
+        });
+      } catch (relayErr) {
+        if (lanErr) {
+          throw new Error(`${relayErr.message} (LAN fallback also failed: ${lanErr.message})`);
+        }
+        throw relayErr;
+      }
     }
 
     throw lanErr || new Error(`Cannot reach E2EE target ${target.name || target.device_id}`);
@@ -5305,24 +5318,36 @@ async function pollAndFinalizeRemote({
   const artifacts = Array.isArray(finalPayload.artifacts) ? finalPayload.artifacts : [];
   for (const art of artifacts) {
     if (!art || !isAllowedArtifactName(art.name)) continue;
-    const dl = await targetRequest({
-      target,
-      method: 'GET',
-      reqPath: `/v1/jobs/${encodeURIComponent(jobId)}/artifacts/${encodeURIComponent(art.name)}`,
-      timeoutSec: 180,
-      preferTransport: currentTransport,
-      stateRoot,
-    });
-    if (dl.status !== 200) {
-      throw new Error(`Failed to download remote artifact ${art.name} (HTTP ${dl.status})`);
-    }
-    if (art.sha256) {
-      const actualSha = sha256Hex(dl.body);
-      if (actualSha !== art.sha256) {
-        throw new Error(`SHA-256 mismatch for artifact ${art.name}`);
+    let downloadedBody = null;
+    let lastDlErr = null;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const dl = await targetRequest({
+          target,
+          method: 'GET',
+          reqPath: `/v1/jobs/${encodeURIComponent(jobId)}/artifacts/${encodeURIComponent(art.name)}`,
+          timeoutSec: 180,
+          preferTransport: currentTransport,
+          stateRoot,
+        });
+        if (dl.status !== 200) {
+          throw new Error(`Failed to download remote artifact ${art.name} (HTTP ${dl.status})`);
+        }
+        if (art.sha256) {
+          const actualSha = sha256Hex(dl.body);
+          if (actualSha !== art.sha256) {
+            throw new Error(`SHA-256 mismatch for artifact ${art.name}`);
+          }
+        }
+        downloadedBody = dl.body;
+        break;
+      } catch (err) {
+        lastDlErr = err;
+        if (attempt === 1) await sleep(1000);
       }
     }
-    writeFileAtomicSecure(path.join(jobDir, art.name), dl.body);
+    if (!downloadedBody) throw lastDlErr || new Error(`Failed to download remote artifact ${art.name}`);
+    writeFileAtomicSecure(path.join(jobDir, art.name), downloadedBody);
   }
 
   const worktree = meta.primary_git_worktree || meta.worktree || '';
@@ -6584,7 +6609,7 @@ export class OddjobRelayDO {
         return jsonResp(400, { ok: false, error: 'invalid OJE1 envelope' });
       }
       const now = Date.now();
-      const entry = { reply: null, expiresAt: now + 120_000, waiters: new Set() };
+      const entry = { reply: null, expiresAt: now + 240_000, waiters: new Set() };
       this.results.set(reqId, entry);
       const pollers = this.pollWaiters.get(to);
       let delivered = false;
@@ -6597,7 +6622,7 @@ export class OddjobRelayDO {
       }
       if (!delivered) {
         const q = this.deviceQueues.get(to) || [];
-        q.push({ reqId, payload: body, expiresAt: now + 120_000 });
+        q.push({ reqId, payload: body, expiresAt: now + 240_000 });
         this.deviceQueues.set(to, q);
       }
       if (entry.reply) {
@@ -6715,11 +6740,11 @@ export class OddjobRelayDO {
       const now = Date.now();
       let entry = this.results.get(reqId);
       if (!entry) {
-        entry = { reply: body, expiresAt: now + 120_000, waiters: new Set() };
+        entry = { reply: body, expiresAt: now + 240_000, waiters: new Set() };
         this.results.set(reqId, entry);
       } else {
         entry.reply = body;
-        entry.expiresAt = now + 120_000;
+        entry.expiresAt = now + 240_000;
         if (entry.waiters.size > 0) {
           const first = entry.waiters.values().next().value;
           first(body);

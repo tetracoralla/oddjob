@@ -42,7 +42,7 @@
 
 ### 方式一：直接下载预编译 Release（无需 Xcode / Swift 环境）
 
-前往 [GitHub Releases](https://github.com/tetracoralla/oddjob/releases/latest) 下载 `Oddjob-v0.8.2-macos-arm64.zip`，解压 `Oddjob.app` 放入 `~/Applications/Oddjob.app` 并建立命令行软链：
+前往 [GitHub Releases](https://github.com/tetracoralla/oddjob/releases/latest) 下载 `Oddjob-v0.8.3-macos-arm64.zip`，解压 `Oddjob.app` 放入 `~/Applications/Oddjob.app` 并建立命令行软链：
 
 ```sh
 mkdir -p ~/.local/bin
@@ -97,7 +97,7 @@ Oddjob 只做三件事：
 
 | `--runner` | 执行器 | `--model` | `--effort` | `--extra-dir` | 说明 |
 | --- | --- | --- | --- | --- | --- |
-| `codex` | Codex | 可选 | 支持 | 支持 | 无人值守模式；省略时只读回填 `~/.codex/config.toml` 根级配置；`exec resume` 热续修复 |
+| `codex` | Codex | 可选 | 支持 | 支持 | 无人值守模式；省略时只读回填 `~/.codex/config.toml` 根级配置；支持 `--speed fast|standard` 与 `6.3-astra` 简写；`exec resume` 热续修复 |
 | `claude` | Claude Code | 可选 | 支持 | 支持 | 无人值守 `-p` 模式；省略时只读回填 `~/.claude/settings.json`；自动剥离 `CLAUDECODE` 支持嵌套调用；`--continue` 修复 |
 | `dsh` | DeepSeek Harness | 不支持（走 profile） | 不支持 | 支持 | 走 `dsh --profile headless --permission-mode workspace-write --approval-policy never`；独立 worktree 自动附加 `--add-dir <repo>/.git` |
 | `agy` | Antigravity CLI | **必填** | 支持 | 支持 | 无人值守 `-p` 模式；`--continue` 修复 |
@@ -156,9 +156,11 @@ oddjob worker pair --relay https://... --tags linux,gpu
 oddjob target pair "oj1:..." --name gpu-box   # 也可简写为 oddjob pair "oj1:..." --name gpu-box
 oddjob targets                                 # 查看在线状态、可用执行器与当前链路（lan / relay）
 
-# 3. 跨机派单（Git bundle 增量同步，远端执行并跑 --verify，完工提交自动拉回本地工作树）：
-oddjob launch --job-id "$JOB_ID" --repo "$REPO" --new-worktree --prompt-file "$PROMPT" \
-  --target gpu-box --runner codex --verify "./scripts/check.sh" --return-to wait
+# 3. 跨机派单（支持 --include-dirty 携带本地草稿，远端提交、未提交补丁与 --collect / $ODDJOB_OUT_DIR 4 MiB 加密分片二进制成品自动回传落盘）：
+oddjob launch --job-id "$JOB_ID" --repo "$REPO" --new-worktree --include-dirty \
+  --collect "dist/**" --prompt-file "$PROMPT" \
+  --target gpu-box --runner codex --model 6.3-astra --speed fast \
+  --verify "./scripts/check.sh" --return-to wait
 ```
 
 更多远端命令：`oddjob worker status`、`oddjob worker uninstall`、`oddjob target set-relay <NAME> <URL|none>`、`oddjob target remove <NAME>`、`oddjob relay status`、`oddjob relay uninstall`、`oddjob relay export-cloudflare --dir DIR`、`oddjob worker-serve [--bind private:47621|none] [--relay URL]`、`oddjob relay-serve [--bind HOST:PORT] [--tunnel cloudflared]`。

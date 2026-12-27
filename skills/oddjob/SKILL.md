@@ -17,7 +17,7 @@ command -v oddjob || test -x "$HOME/.local/bin/oddjob"
 
 If missing, ask the user before installing, then install either from the latest GitHub Release or from source:
 
-- **Prebuilt app (recommended)**: download `Oddjob-v0.8.2-macos-arm64.zip` from `https://github.com/tetracoralla/oddjob/releases/latest`, unzip `Oddjob.app` into `~/Applications/Oddjob.app`, and symlink:
+- **Prebuilt app (recommended)**: download `Oddjob-v0.8.3-macos-arm64.zip` from `https://github.com/tetracoralla/oddjob/releases/latest`, unzip `Oddjob.app` into `~/Applications/Oddjob.app`, and symlink:
   ```sh
   mkdir -p ~/.local/bin
   ln -sfn "$HOME/Applications/Oddjob.app/Contents/Helpers/oddjob" "$HOME/.local/bin/oddjob"
@@ -63,14 +63,14 @@ Key commands & flags:
     - Any SSH VPS: `oddjob relay install --bind 0.0.0.0:47622` (or foreground `oddjob relay-serve [--bind HOST:PORT] [--tunnel cloudflared]`).
   - Worker setup: `oddjob worker install [--bind private:47621] [--relay URL] [--slots N] [--tags a,b]`, `oddjob worker status`, `oddjob worker uninstall`, `oddjob worker pair [--relay URL] [--tags a,b]` (outputs an `oj1:...` pair code).
   - Client pairing, relay rotation & discovery: `oddjob target pair <PAIR_CODE> --name <ALIAS>` (or `oddjob pair ...`), `oddjob target set-relay <NAME> <RELAY_URL|none>`, `oddjob targets` (shows online status, runners, and `lan`/`relay` transport), `oddjob target remove <NAME>`.
-  - Remote launch: pass `--target <ALIAS|tag:TAG>` to `oddjob launch` (Git bundle syncs automatically and commits fast-forward back into the local worktree on completion).
+  - Remote launch & deliverables collection: pass `--target <ALIAS|tag:TAG>` to `oddjob launch` (Git bundle syncs automatically; commits fast-forward and remote `uncommitted.patch` auto-applies back into the local worktree). Add `--include-dirty` to forward uncommitted local drafts safely (with `input_tree_sha` conflict protection on explicit worktrees), `--collect <REL_PATH_OR_GLOB>` (repeatable) and/or worker writes to `$ODDJOB_OUT_DIR` to pull back ignored/binary deliverables (3D meshes, screenshots, build archives) in SHA-256 verified 4 MiB encrypted chunks directly into `<LOCAL_WORKTREE>` and `<LOCAL_JOB_DIR>/out/`. Codex also supports `--speed fast|standard` (`service_tier="priority"|"default"`) and `6.3-astra` shorthand.
   - Windows / Linux hosts install directly from GitHub (`npm install -g github:tetracoralla/oddjob`, Node 22+) or run `node portable/oddjob.mjs ...` (state root `%LOCALAPPDATA%\Oddjob` on Windows, `~/.local/state/oddjob` on POSIX, `ODDJOB_HOME` override).
 
 ### Supported Runners
 
 | `--runner` | Executor | `--model` | `--effort` | `--extra-dir` | Notes |
 | --- | --- | --- | --- | --- | --- |
-| `codex` | Codex | Optional (reads `~/.codex/config.toml`) | Supported | Supported | Unattended full access; `exec resume` repair |
+| `codex` | Codex | Optional (reads `~/.codex/config.toml`) | Supported | Supported | Unattended full access; supports `--speed fast|standard` & `6.3-astra`; `exec resume` repair |
 | `claude` | Claude Code | Optional (reads `~/.claude/settings.json`) | Supported | Supported | Unattended `-p` mode; strips `CLAUDECODE` for nested calls; `--continue` repair |
 | `dsh` | DeepSeek Harness | Unsupported (profile config) | Unsupported | Supported | `dsh --profile headless --approval-policy never`; auto-adds `<repo>/.git` on linked worktrees |
 | `agy` | Antigravity CLI | **Required** | Supported | Supported | Unattended `-p` mode; `--continue` repair |

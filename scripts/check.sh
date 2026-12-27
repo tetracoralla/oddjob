@@ -16,6 +16,9 @@ fi
 codesign --verify --deep --strict "$DEV"
 python3 "$HERE/Tests/dispatch_checks.py" "$DEV/Contents/Helpers/oddjob"
 python3 "$HERE/Tests/portable_cross_checks.py" "$DEV/Contents/Helpers/oddjob"
+NODE_BIN=$(command -v node 2>/dev/null || true)
+[ -n "$NODE_BIN" ] || NODE_BIN="$HOME/.local/bin/node"
+"$NODE_BIN" "$HERE/Tests/deliverables_checks.mjs" "$DEV/Contents/Helpers/oddjob"
 
 for manifest in \
     "$HERE/plugin.json" \

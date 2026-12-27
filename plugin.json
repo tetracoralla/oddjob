@@ -1,7 +1,7 @@
 {
   "name": "oddjob",
   "displayName": "Oddjob",
-  "version": "0.8.2",
+  "version": "0.8.3",
   "description": "Cross-shell coding agent CLI supervisor (native macOS Swift 6 + Windows/Linux zero-dependency Node 22+ portable runtime): dispatch heavy tasks locally or across networks with zero-account E2EE pairing and self-hosted blind relays into isolated Git worktrees across Codex, Claude Code, DeepSeek Harness, Antigravity, OpenCode, Kimi, MiniMax, and ZCode.",
   "logo": "Resources/AppIcon.svg",
   "author": "OpenAdam",
